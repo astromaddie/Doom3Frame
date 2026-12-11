@@ -1,0 +1,46 @@
+From de6d5fe3273f0f479551eb14e419c7bd59e11b2a Mon Sep 17 00:00:00 2001
+From: Madison <astromaddie@gmail.com>
+Date: Sat, 12 Dec 2026 07:49:46 +0900
+Subject: [PATCH] Name the Steam Frame port Doom3Frame
+
+---
+ app/src/frame/res/values/strings.xml | 4 ++++
+ docs/STEAM_FRAME.md                  | 8 ++++----
+ 2 files changed, 8 insertions(+), 4 deletions(-)
+ create mode 100644 app/src/frame/res/values/strings.xml
+
+diff --git a/app/src/frame/res/values/strings.xml b/app/src/frame/res/values/strings.xml
+new file mode 100644
+index 0000000..3541ea5
+--- /dev/null
++++ b/app/src/frame/res/values/strings.xml
+@@ -0,0 +1,4 @@
++<?xml version="1.0" encoding="utf-8"?>
++<resources>
++    <string name="doom3quest">Doom3Frame</string>
++</resources>
+diff --git a/docs/STEAM_FRAME.md b/docs/STEAM_FRAME.md
+index 3deabcb..faf720e 100644
+--- a/docs/STEAM_FRAME.md
++++ b/docs/STEAM_FRAME.md
+@@ -1,6 +1,6 @@
+-# Doom3Quest on Steam Frame
++# Doom3Frame
+ 
+-The `frame` Android build runs Doom3Quest's ARM64 OpenXR and GLES renderer in Lepton. The APK has its own package ID, `com.drbeef.doom3quest.frame`.
++Doom3Frame runs Doom3Quest's ARM64 OpenXR and GLES renderer in Lepton. The APK has its own package ID, `com.drbeef.doom3quest.frame`.
+ 
+ ## Build
+ 
+@@ -10,9 +10,9 @@ Use a Linux x86-64 shell or WSL with JDK 17, Android SDK platform 32, Build Tool
+ bash ./gradlew :app:assembleFrame
+ ```
+ 
+-The Frame build downloads the Khronos OpenXR 1.1.63 loader from Maven Central and checks its SHA-256. The APK is `app/build/outputs/apk/frame/app-frame.apk`.
++The Frame build downloads the Khronos OpenXR 1.1.63 loader from Maven Central and checks its SHA-256. The Gradle output is `app/build/outputs/apk/frame/app-frame.apk`. The install package is named `Doom3Frame.apk`.
+ 
+-Add the APK to the Frame's Steam library with the Lepton compatibility tool and start it through Steam for OpenXR input. The build uses the runtime's recommended eye size with one sample per pixel and follows the refresh rate Steam selects for the shortcut.
++Add the APK to the Frame's Steam library with the Lepton compatibility tool and name the shortcut Doom3Frame. Start it through Steam for OpenXR input. The build uses the runtime's recommended eye size with one sample per pixel and follows the refresh rate Steam selects for the shortcut.
+ 
+ ## Game files
+ 
