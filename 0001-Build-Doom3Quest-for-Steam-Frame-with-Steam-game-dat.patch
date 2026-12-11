@@ -1,0 +1,1197 @@
+From 5937e4a24f564cf9acd98a5bcec1c97447a0f116 Mon Sep 17 00:00:00 2001
+From: Madison <astromaddie@gmail.com>
+Date: Sat, 12 Dec 2026 01:54:25 +0900
+Subject: [PATCH] Build Doom3Quest for Steam Frame with Steam game data
+
+---
+ .gitattributes                                |   1 +
+ app/build.gradle                              |  87 +++++-
+ app/src/frame/AndroidManifest.xml             |  14 +
+ .../drbeef/doom3quest/GLES3JNIActivity.java   |  56 +++-
+ .../com/drbeef/doom3quest/SteamDoom3Data.java | 256 ++++++++++++++++++
+ app/src/main/jni/Application.mk               |   5 +
+ .../jni/Doom3Quest/Doom3Quest_SurfaceView.c   |  32 ++-
+ app/src/main/jni/Doom3Quest/VrBase.c          |  59 +++-
+ app/src/main/jni/Doom3Quest/VrBase.h          |   8 +
+ .../main/jni/Doom3Quest/VrFrameBindings.inc   |  43 +++
+ app/src/main/jni/Doom3Quest/VrFramebuffer.c   |  33 ++-
+ app/src/main/jni/Doom3Quest/VrInput.c         |  28 ++
+ app/src/main/jni/Doom3Quest/VrRenderer.c      |  49 +++-
+ .../neo/framework/FileSystem.cpp              |  27 ++
+ .../neo/mobile/Android.mk                     |   5 +-
+ app/src/main/res/values/strings.xml           |   2 +
+ docs/STEAM_FRAME.md                           |  25 ++
+ 17 files changed, 708 insertions(+), 22 deletions(-)
+ create mode 100644 .gitattributes
+ create mode 100644 app/src/frame/AndroidManifest.xml
+ create mode 100644 app/src/main/java/com/drbeef/doom3quest/SteamDoom3Data.java
+ create mode 100644 app/src/main/jni/Doom3Quest/VrFrameBindings.inc
+ create mode 100644 docs/STEAM_FRAME.md
+
+diff --git a/.gitattributes b/.gitattributes
+new file mode 100644
+index 0000000..d4aaa68
+--- /dev/null
++++ b/.gitattributes
+@@ -0,0 +1 @@
++/gradlew text eol=lf
+diff --git a/app/build.gradle b/app/build.gradle
+index 8d0c98a..682dc32 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -11,6 +11,42 @@ if (keystorePropertiesFile.exists()) {
+     keystoreProperties.load(new FileInputStream(keystorePropertiesFile))
+ }
+ 
++def frameLoaderVersion = '1.1.63'
++def frameLoaderHash = '622419d2f6741c3443a3beb4779af0764318edd01830de967f24c741ebcded73'
++def frameJniLibs = layout.buildDirectory.dir('generated/frameOpenXr/jniLibs')
++def frameLoaderFile = frameJniLibs.map { it.file('arm64-v8a/libopenxr_loader.so') }
++def frameAssets = layout.buildDirectory.dir('generated/frameAssets')
++
++configurations {
++    frameOpenXrLoader {
++        canBeConsumed = false
++        transitive = false
++    }
++}
++
++def prepareFrameOpenXr = tasks.register('prepareFrameOpenXr') {
++    inputs.files(configurations.frameOpenXrLoader)
++    inputs.property('loaderSha256', frameLoaderHash)
++    outputs.file(frameLoaderFile)
++    doLast {
++        def aar = configurations.frameOpenXrLoader.singleFile
++        def digest = java.security.MessageDigest.getInstance('SHA-256')
++        aar.eachByte(8192) { bytes, length -> digest.update(bytes, 0, length) }
++        if (digest.digest().encodeHex().toString() != frameLoaderHash) {
++            throw new GradleException('Unexpected SHA-256 for the Steam Frame OpenXR loader')
++        }
++        def output = frameLoaderFile.get().asFile
++        new java.util.zip.ZipFile(aar).withCloseable { archive ->
++            def entry = archive.getEntry('jni/arm64-v8a/libopenxr_loader.so')
++            if (entry == null) throw new GradleException('The OpenXR AAR has no ARM64 loader')
++            output.parentFile.mkdirs()
++            archive.getInputStream(entry).withCloseable { input ->
++                output.withOutputStream { stream -> stream << input }
++            }
++        }
++    }
++}
++
+ android {
+     namespace 'com.drbeef.doom3quest'
+     compileSdk 32
+@@ -40,6 +76,10 @@ android {
+         }
+     }
+ 
++    buildFeatures {
++        buildConfig true
++    }
++
+     externalNativeBuild {
+         ndkBuild {
+             path 'src/main/jni/Android.mk'
+@@ -47,9 +87,11 @@ android {
+     }
+ 
+     sourceSets {
+-        main {
+-            jniLibs.srcDirs = ['src/main/jni/OpenXR/android']
+-        }
++        main.assets.setSrcDirs([])
++        debug.assets.srcDir 'src/main/assets'
++        release.assets.srcDir 'src/main/assets'
++        debug.jniLibs.srcDir 'src/main/jni/OpenXR/android'
++        release.jniLibs.srcDir 'src/main/jni/OpenXR/android'
+     }
+ 
+     buildTypes {
+@@ -58,6 +100,17 @@ android {
+             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+             signingConfig keystorePropertiesFile.exists() ? signingConfigs.release : null
+         }
++        frame {
++            initWith release
++            matchingFallbacks = ['release']
++            applicationIdSuffix '.frame'
++            versionNameSuffix '-frame'
++            signingConfig signingConfigs.debug
++            externalNativeBuild.ndkBuild {
++                arguments 'DOOM3_STEAM_FRAME=1', "DOOM3_OPENXR_LOADER=${frameLoaderFile.get().asFile.absolutePath}",
++                          "-j${Math.min(8, Runtime.runtime.availableProcessors())}"
++            }
++        }
+     }
+     compileOptions {
+         sourceCompatibility JavaVersion.VERSION_1_8
+@@ -71,6 +124,18 @@ android {
+     }
+ }
+ 
++android.sourceSets.frame.jniLibs.srcDir frameJniLibs
++android.sourceSets.frame.assets.srcDir frameAssets
++
++androidComponents {
++    beforeVariants(selector().withBuildType('frame')) { variant ->
++        variant.minSdk = 30
++    }
++    onVariants(selector().withBuildType('frame')) { variant ->
++        variant.packaging.jniLibs.useLegacyPackaging.set(true)
++    }
++}
++
+ android {
+     task PackVrSupportPK4 {
+         dependsOn 'Pack399PK4'
+@@ -119,7 +184,21 @@ android {
+     preBuild.dependsOn PackVrSupportPK4
+ }
+ dependencies {
++    frameOpenXrLoader "org.khronos.openxr:openxr_loader_for_android:${frameLoaderVersion}@aar"
+     implementation "com.android.support:support-compat:26.1.0"
+     implementation "com.android.support:support-core-utils:26.1.0"
+     implementation files('src/main/libs/haptic_service.aar')
+-}
+\ No newline at end of file
++}
++
++def prepareFrameAssets = tasks.register('prepareFrameAssets', Sync) {
++    dependsOn 'PackVrSupportPK4'
++    from('src/main/assets') { exclude 'demo*.pk4' }
++    into frameAssets
++}
++
++tasks.configureEach { task ->
++    if (task.name == 'preFrameBuild' || task.name.startsWith('configureNdkBuildFrame') || task.name.startsWith('buildNdkBuildFrame')) {
++        task.dependsOn prepareFrameOpenXr
++    }
++    if (task.name == 'preFrameBuild') task.dependsOn prepareFrameAssets
++}
+diff --git a/app/src/frame/AndroidManifest.xml b/app/src/frame/AndroidManifest.xml
+new file mode 100644
+index 0000000..7d1c998
+--- /dev/null
++++ b/app/src/frame/AndroidManifest.xml
+@@ -0,0 +1,14 @@
++<?xml version="1.0" encoding="utf-8"?>
++<manifest xmlns:android="http://schemas.android.com/apk/res/android"
++    xmlns:tools="http://schemas.android.com/tools">
++    <uses-feature android:name="android.hardware.vr.headtracking" tools:node="remove" />
++    <uses-feature android:glEsVersion="0x00030001" android:required="false" tools:replace="android:required" />
++
++    <application android:requestLegacyExternalStorage="true">
++        <meta-data android:name="com.samsung.android.vr.application.mode" tools:node="remove" />
++        <meta-data android:name="com.oculus.supportedDevices" tools:node="remove" />
++        <meta-data android:name="com.oculus.ossplash" tools:node="remove" />
++        <meta-data android:name="pvr.app.type" tools:node="remove" />
++        <activity android:name="com.drbeef.doom3quest.GLES3JNIActivity" android:exported="true" />
++    </application>
++</manifest>
+diff --git a/app/src/main/java/com/drbeef/doom3quest/GLES3JNIActivity.java b/app/src/main/java/com/drbeef/doom3quest/GLES3JNIActivity.java
+index 923b523..0f1c6f0 100644
+--- a/app/src/main/java/com/drbeef/doom3quest/GLES3JNIActivity.java
++++ b/app/src/main/java/com/drbeef/doom3quest/GLES3JNIActivity.java
+@@ -5,6 +5,7 @@ package com.drbeef.doom3quest;
+ import android.Manifest;
+ import android.annotation.SuppressLint;
+ import android.app.Activity;
++import android.app.AlertDialog;
+ import android.content.Intent;
+ import android.content.pm.ApplicationInfo;
+ import android.content.pm.PackageManager;
+@@ -63,6 +64,8 @@ import static android.system.Os.setenv;
+ 	private String commandLineParams;
+ 
+ 	private SurfaceView mView;
++	private boolean frameNativeReady;
++	private boolean frameSurfaceStarted;
+ 
+ 
+ 	public void shutdown() {
+@@ -202,20 +205,40 @@ import static android.system.Os.setenv;
+ 	public void create() {
+ 
+ 		//Define paths
+-		File root = new File("/sdcard/Doom3Quest");
+-		File base = new File(root, "base");
+-		File cdoom = new File(root, "cdoom");
+-		File doom2 = new File(root, "Doom_II_for_Doom_3_unofficial");
+-		File roe = new File(root, "d3xp");
+-		File lm = new File(root, "d3le");
+-		File tfp = new File(root, "tfphobos");
++		boolean frame = "frame".equals(BuildConfig.BUILD_TYPE);
++		File root = new File(frame ? "/sdcard/Documents/Doom3Quest" : "/sdcard/Doom3Quest");
++		File support = frame ? new File(root, "vr-support") : root;
++		File data = frame ? SteamDoom3Data.find(new File("/home/steamos/.local/share/Steam")) : null;
++		if (frame && data == null) {
++			if (!SteamDoom3Data.isCompleteOriginal(root)) {
++				Log.e(APPLICATION, "Original Doom 3 game files were not found in Steam or " + root);
++				new AlertDialog.Builder(this)
++						.setTitle(R.string.frame_data_missing_title)
++						.setMessage(R.string.frame_data_missing_message)
++						.setPositiveButton(android.R.string.ok, (dialog, which) -> finish())
++						.setOnCancelListener(dialog -> finish())
++						.show();
++				return;
++			}
++			data = root;
++		}
++		File base = new File(support, "base");
++		File cdoom = new File(support, "cdoom");
++		File doom2 = new File(support, "Doom_II_for_Doom_3_unofficial");
++		File roe = new File(support, "d3xp");
++		File lm = new File(support, "d3le");
++		File tfp = new File(support, "tfphobos");
+ 
+ 		//Create file structure
+ 		base.mkdirs();
+ 		copy_common_assets(base);
+-		for (int i = 0; i <= 3; i++) {
+-			copy_asset(base.getAbsolutePath(), "demo0" + i + ".pk4", false);
++		if (!frame) {
++			for (int i = 0; i <= 3; i++) {
++				copy_asset(base.getAbsolutePath(), "demo0" + i + ".pk4", false);
++			}
+ 		}
++		File retailExpansion = frame ? SteamDoom3Data.findChild(data, "d3xp") : null;
++		if (retailExpansion != null && retailExpansion.isDirectory()) roe.mkdirs();
+ 		copy_asset(root.getAbsolutePath(), "commandline.txt", false);
+ 		copy_optional_assets(cdoom, "pak399cd.pk4");
+ 		copy_optional_assets(doom2, "pak399d2.pk4");
+@@ -291,6 +314,11 @@ import static android.system.Os.setenv;
+ 			ApplicationInfo ai =  getApplicationInfo();
+ 
+ 			setenv("USER_FILES", root.getAbsolutePath(), true);
++			if (frame) {
++				setenv("DOOM3_FRAME_SUPPORT", support.getAbsolutePath(), true);
++				setenv("DOOM3_FRAME_DATA", data.getAbsolutePath(), true);
++				Log.i(APPLICATION, "Doom 3 data: " + data);
++			}
+ 			setenv("GAMELIBDIR", getApplicationInfo().nativeLibraryDir, true);
+ 			setenv("GAMETYPE", "16", true); // hard coded for now
+ 		}
+@@ -310,6 +338,10 @@ import static android.system.Os.setenv;
+ 		}
+ 
+ 		GLES3JNILib.onCreate( this, commandLineParams, Build.MANUFACTURER );
++		if (frame) {
++			frameNativeReady = true;
++			if (mView.getHolder().getSurface().isValid()) surfaceCreated(mView.getHolder());
++		}
+ 	}
+ 
+ 	public void copy_common_assets(File path) {
+@@ -395,18 +427,24 @@ import static android.system.Os.setenv;
+ 
+ 	@Override public void surfaceCreated( SurfaceHolder holder )
+ 	{
++		if ("frame".equals(BuildConfig.BUILD_TYPE)) {
++			if (!frameNativeReady || frameSurfaceStarted) return;
++			frameSurfaceStarted = true;
++		}
+ 		Log.v(APPLICATION, "GLES3JNIActivity::surfaceCreated()" );
+ 		GLES3JNILib.onSurfaceCreated( holder.getSurface() );
+ 	}
+ 
+ 	@Override public void surfaceChanged( SurfaceHolder holder, int format, int width, int height )
+ 	{
++		if ("frame".equals(BuildConfig.BUILD_TYPE) && !frameSurfaceStarted) return;
+ 		Log.v(APPLICATION, "GLES3JNIActivity::surfaceChanged()" );
+ 		GLES3JNILib.onSurfaceChanged( holder.getSurface() );
+ 	}
+ 
+ 	@Override public void surfaceDestroyed( SurfaceHolder holder )
+ 	{
++		frameSurfaceStarted = false;
+ 		Log.v(APPLICATION, "GLES3JNIActivity::surfaceDestroyed()" );
+ 	}
+ }
+diff --git a/app/src/main/java/com/drbeef/doom3quest/SteamDoom3Data.java b/app/src/main/java/com/drbeef/doom3quest/SteamDoom3Data.java
+new file mode 100644
+index 0000000..702b54e
+--- /dev/null
++++ b/app/src/main/java/com/drbeef/doom3quest/SteamDoom3Data.java
+@@ -0,0 +1,256 @@
++package com.drbeef.doom3quest;
++
++import java.io.File;
++import java.io.IOException;
++import java.nio.charset.StandardCharsets;
++import java.nio.file.Files;
++import java.util.ArrayList;
++import java.util.List;
++import java.util.Locale;
++
++/**
++ * Locates the original Steam Doom 3 (app 9050) install so the app can stream
++ * its paks from there instead of shipping copies. The BFG Edition (app
++ * 208200) is deliberately unsupported: only app 9050 is looked at and only
++ * the original pak000.pk4 .. pak008.pk4 set counts as a complete game.
++ *
++ * Nothing here writes or copies game files; it only lists directories and
++ * parses two small VDF files. Malformed VDF content or bad paths are treated
++ * as absent rather than throwing.
++ */
++final class SteamDoom3Data {
++
++    static final int APP_ID = 9050;
++    private static final int PAK_COUNT = 9; // pak000.pk4 .. pak008.pk4
++
++    private SteamDoom3Data() {
++    }
++
++    /**
++     * Returns the game directory for the original Doom 3, or null if no
++     * library has a complete original install. steamRoot is the Steam
++     * installation root (e.g. /home/steamos/.local/share/Steam); additional
++     * library roots are read from steamapps/libraryfolders.vdf.
++     */
++    static File find(File steamRoot) {
++        if (steamRoot == null || !steamRoot.isDirectory()) {
++            return null;
++        }
++        List<File> roots = new ArrayList<File>();
++        roots.add(steamRoot);
++        for (File lib : libraryRoots(steamRoot)) {
++            boolean duplicate = false;
++            for (File known : roots) {
++                if (samePath(known, lib)) {
++                    duplicate = true;
++                    break;
++                }
++            }
++            if (!duplicate) {
++                roots.add(lib);
++            }
++        }
++        for (File root : roots) {
++            File gameDir = gameDirForRoot(root);
++            if (gameDir != null && isCompleteOriginal(gameDir)) {
++                return gameDir;
++            }
++        }
++        return null;
++    }
++
++    /**
++     * Case-insensitive lookup of a direct child of dir. Returns null when
++     * dir is missing or unreadable, or when no child matches.
++     */
++    static File findChild(File dir, String name) {
++        if (dir == null || name == null || !dir.isDirectory()) {
++            return null;
++        }
++        File[] children = dir.listFiles();
++        if (children == null) {
++            return null;
++        }
++        for (File child : children) {
++            if (name.equalsIgnoreCase(child.getName())) {
++                return child;
++            }
++        }
++        return null;
++    }
++
++    /**
++     * True when the given game directory holds the complete original game:
++     * a base folder with pak000.pk4 through pak008.pk4, matched
++     * case-insensitively. BFG-style installs do not satisfy this unless the
++     * original pak range is present, and they are never located through the
++     * BFG manifest anyway (only app 9050 is consulted).
++     */
++    static boolean isCompleteOriginal(File gameDir) {
++        File base = findChild(gameDir, "base");
++        if (base == null || !base.isDirectory()) {
++            return false;
++        }
++        for (int i = 0; i < PAK_COUNT; i++) {
++            String name = String.format(Locale.ROOT, "pak%03d.pk4", i);
++            File pak = findChild(base, name);
++            if (pak == null || !pak.isFile() || !pak.canRead() || pak.length() == 0) {
++                return false;
++            }
++        }
++        return true;
++    }
++
++    /** Extra library roots from steamapps/libraryfolders.vdf. */
++    private static List<File> libraryRoots(File steamRoot) {
++        List<File> roots = new ArrayList<File>();
++        File steamApps = findChild(steamRoot, "steamapps");
++        if (steamApps == null || !steamApps.isDirectory()) {
++            return roots;
++        }
++        File vdf = findChild(steamApps, "libraryfolders.vdf");
++        if (vdf == null || !vdf.isFile()) {
++            return roots;
++        }
++        String text = readTextQuietly(vdf);
++        if (text == null) {
++            return roots;
++        }
++        List<String> tokens = vdfTokens(text);
++        for (String raw : vdfValuesForKey(tokens, "path")) {
++            File lib = asDirectory(raw);
++            if (lib != null && !samePath(steamRoot, lib)) {
++                roots.add(lib);
++            }
++        }
++        return roots;
++    }
++
++    /**
++     * Resolves the game directory for one library root: installdir from
++     * appmanifest_9050.acf when present and valid, otherwise the plain
++     * "Doom 3" folder under steamapps/common. Returns null when neither
++     * candidate resolves to a directory.
++     */
++    private static File gameDirForRoot(File steamRoot) {
++        File steamApps = findChild(steamRoot, "steamapps");
++        if (steamApps == null || !steamApps.isDirectory()) {
++            return null;
++        }
++        File common = findChild(steamApps, "common");
++        if (common == null || !common.isDirectory()) {
++            return null;
++        }
++        String installdir = null;
++        File manifest = findChild(steamApps, "appmanifest_" + APP_ID + ".acf");
++        if (manifest != null && manifest.isFile()) {
++            String text = readTextQuietly(manifest);
++            if (text != null) {
++                installdir = vdfValueForKey(vdfTokens(text), "installdir");
++            }
++        }
++        if (installdir != null) {
++            File fromManifest = resolveUnder(common, installdir);
++            if (fromManifest != null && isCompleteOriginal(fromManifest)) {
++                return fromManifest;
++            }
++        }
++        return findChild(common, "Doom 3");
++    }
++
++    /** Relative installdir under common, sanitized; null when unusable. */
++    private static File resolveUnder(File common, String installdir) {
++        String rel = installdir.trim();
++        if (rel.isEmpty() || rel.equals(".") || rel.equals("..") || rel.contains("/") || rel.contains("\\")) {
++            return null;
++        }
++        return findChild(common, rel);
++    }
++
++    private static File asDirectory(String raw) {
++        if (raw == null) {
++            return null;
++        }
++        String path = raw.trim().replace('\\', File.separatorChar);
++        if (path.isEmpty()) {
++            return null;
++        }
++        File dir = new File(path);
++        return dir.isDirectory() ? dir : null;
++    }
++
++    private static boolean samePath(File a, File b) {
++        try {
++            return a.getCanonicalPath().equals(b.getCanonicalPath());
++        } catch (IOException e) {
++            return a.getAbsolutePath().equals(b.getAbsolutePath());
++        }
++    }
++
++    /**
++     * Minimal VDF token scan: every double-quoted string in order, with
++     * backslash escapes resolved. Braces and unquoted scalars are skipped,
++     * which is enough to pair keys with their values.
++     */
++    private static List<String> vdfTokens(String text) {
++        List<String> tokens = new ArrayList<String>();
++        int i = 0;
++        while (i < text.length()) {
++            char c = text.charAt(i);
++            if (c != '"') {
++                i++;
++                continue;
++            }
++            StringBuilder value = new StringBuilder();
++            i++;
++            boolean closed = false;
++            while (i < text.length()) {
++                char d = text.charAt(i);
++                if (d == '\\' && i + 1 < text.length()) {
++                    value.append(text.charAt(i + 1));
++                    i += 2;
++                } else if (d == '"') {
++                    i++;
++                    closed = true;
++                    break;
++                } else {
++                    value.append(d);
++                    i++;
++                }
++            }
++            if (!closed) {
++                break; // unterminated quote: treat the rest as absent
++            }
++            tokens.add(value.toString());
++        }
++        return tokens;
++    }
++
++    private static String vdfValueForKey(List<String> tokens, String key) {
++        for (int i = 0; i + 1 < tokens.size(); i++) {
++            if (key.equals(tokens.get(i))) {
++                return tokens.get(i + 1);
++            }
++        }
++        return null;
++    }
++
++    private static List<String> vdfValuesForKey(List<String> tokens, String key) {
++        List<String> values = new ArrayList<String>();
++        for (int i = 0; i + 1 < tokens.size(); i++) {
++            if (key.equals(tokens.get(i))) {
++                values.add(tokens.get(i + 1));
++            }
++        }
++        return values;
++    }
++
++    private static String readTextQuietly(File file) {
++        try {
++            byte[] data = Files.readAllBytes(file.toPath());
++            return new String(data, StandardCharsets.UTF_8);
++        } catch (IOException e) {
++            return null;
++        }
++    }
++}
+diff --git a/app/src/main/jni/Application.mk b/app/src/main/jni/Application.mk
+index 52f2b08..6b48dc6 100644
+--- a/app/src/main/jni/Application.mk
++++ b/app/src/main/jni/Application.mk
+@@ -8,6 +8,11 @@ APP_PLATFORM := android-19
+ 
+ APP_CFLAGS += -Wl,--no-undefined
+ 
++ifeq ($(DOOM3_STEAM_FRAME),1)
++APP_PLATFORM := android-30
++APP_CFLAGS += -DDOOM3_STEAM_FRAME=1
++endif
++
+ APPLICATIONMK_PATH = $(call my-dir)
+ 
+ TOP_DIR			:= $(APPLICATIONMK_PATH)
+diff --git a/app/src/main/jni/Doom3Quest/Doom3Quest_SurfaceView.c b/app/src/main/jni/Doom3Quest/Doom3Quest_SurfaceView.c
+index bc5b29f..60b803d 100644
+--- a/app/src/main/jni/Doom3Quest/Doom3Quest_SurfaceView.c
++++ b/app/src/main/jni/Doom3Quest/Doom3Quest_SurfaceView.c
+@@ -417,6 +417,9 @@ void Doom3Quest_finishEyeBuffer( )
+ }
+ 
+ void shutdownVR() {
++#ifdef DOOM3_STEAM_FRAME
++	VR_DestroyRenderer(VR_GetEngine());
++#endif
+ 	VR_LeaveVR(VR_GetEngine());
+ }
+ 
+@@ -455,10 +458,21 @@ void * AppThreadFunction(void * parm) {
+ 	ovrEgl_Clear( &Egl );
+ 	ovrEgl_CreateContext(&Egl, NULL);
+ 
++#ifdef DOOM3_STEAM_FRAME
++    const char* userFiles = getenv("USER_FILES");
++    if (userFiles != NULL && chdir(userFiles) != 0) {
++        ALOGE("Could not enter the Doom 3 Documents directory: %s", userFiles);
++    }
++#else
+     chdir("/sdcard/Doom3Quest");
++#endif
+ 
+ 	VR_SetConfig(VR_CONFIG_NEED_RECENTER, true);
+ 	VR_EnterVR(VR_GetEngine(), Egl);
++#ifdef DOOM3_STEAM_FRAME
++	VR_InitRenderer(VR_GetEngine(), true);
++	VR_SetConfig(VR_CONFIG_VIEWPORT_VALID, true);
++#endif
+ 	IN_VRInit(VR_GetEngine());
+ 
+     //Should now be all set up and ready - start the Doom3 main loop
+@@ -479,6 +493,7 @@ void * AppThreadFunction(void * parm) {
+ //All the stuff we want to do each frame
+ void Doom3Quest_FrameSetup(int controlscheme, int switch_sticks, int refresh, float msaa, float supersampling)
+ {
++#ifndef DOOM3_STEAM_FRAME
+ 	//Inform GL thread about required framebuffer parameters.
+ 	if (Doom3Quest_useScreenLayer()) {
+ 		supersampling = 1.3f;
+@@ -497,6 +512,9 @@ void Doom3Quest_FrameSetup(int controlscheme, int switch_sticks, int refresh, fl
+ 		VR_SetRefreshRate(refresh);
+ 		currentRefresh = VR_GetRefreshRate();
+ 	}
++#else
++	currentRefresh = VR_GetRefreshRate();
++#endif
+ 
+ 	int runtimeRefresh = VR_ConsumePendingRefreshRate();
+ 	if (runtimeRefresh > 0) {
+@@ -672,7 +690,12 @@ JNIEXPORT void JNICALL Java_com_drbeef_doom3quest_GLES3JNILib_onCreate( JNIEnv *
+ 	argc = ParseCommandLine(strdup(cmdLine), argv);
+ 
+ 
+-	//Get device vendor (uppercase)
++	// Use the build's explicit platform on Frame. Quest and Pico use the manufacturer.
++#ifdef DOOM3_STEAM_FRAME
++	VR_SetPlatformFLag(VR_PLATFORM_CONTROLLER_QUEST, true); // Optional Touch bindings for SteamVR's compatibility profile.
++	VR_SetConfigFloat(VR_CONFIG_VIEWPORT_SUPERSAMPLING, 1.0f);
++	VR_SetConfig(VR_CONFIG_VIEWPORT_MSAA, 1);
++#else
+ 	const char *devicename = (*env)->GetStringUTFChars(env, device, &iscopy);
+ 	char vendor[64];
+ 	sscanf(devicename, "%[^:]", vendor);
+@@ -695,17 +718,20 @@ JNIEXPORT void JNICALL Java_com_drbeef_doom3quest_GLES3JNILib_onCreate( JNIEnv *
+ 		VR_SetPlatformFLag(VR_PLATFORM_EXTENSION_REFRESH, true);
+ 		VR_SetPlatformFLag(VR_PLATFORM_VIEWPORT_UNCENTERED, true);
+ 	}
+-	VR_SetPlatformFLag(VR_PLATFORM_TRACKING_FLOOR, true);
+ 	VR_SetPlatformFLag(VR_PLATFORM_VIEWPORT_SQUARE, true);
+ 	VR_SetConfigFloat(VR_CONFIG_VIEWPORT_SUPERSAMPLING, 1.3f);
++#endif
++	VR_SetPlatformFLag(VR_PLATFORM_TRACKING_FLOOR, true);
+ 
+ 	//Init VR
+ 	ovrJava java;
+ 	java.Vm = (JavaVM*)jVM;
+ 	java.ActivityObject = (*env)->NewGlobalRef( env, activity );
+ 	(*java.Vm)->AttachCurrentThread(java.Vm, &java.Env, NULL);
+-	VR_Init(&java, "Doom3Quest", "1");
++	VR_Init(&java, "Doom3Quest", 1);
++#ifndef DOOM3_STEAM_FRAME
+ 	VR_InitRenderer(VR_GetEngine(), true);
++#endif
+ }
+ 
+ 
+diff --git a/app/src/main/jni/Doom3Quest/VrBase.c b/app/src/main/jni/Doom3Quest/VrBase.c
+index 2fc9573..0b2bde1 100644
+--- a/app/src/main/jni/Doom3Quest/VrBase.c
++++ b/app/src/main/jni/Doom3Quest/VrBase.c
+@@ -18,6 +18,44 @@ static int vr_device_version = VR_DEVICE_VERSION_UNKNOWN;
+ static char vr_system_name[XR_MAX_SYSTEM_NAME_SIZE] = "";
+ int vr_initialized = 0;
+ 
++#ifdef DOOM3_STEAM_FRAME
++static const char* frameControllerExtension = "XR_VALVE_frame_controller_interaction";
++static bool frameControllerEnabled;
++static bool frameCylinderEnabled;
++
++bool VR_FrameControllerEnabled(void) { return frameControllerEnabled; }
++bool VR_FrameCylinderEnabled(void) { return frameCylinderEnabled; }
++
++static bool VR_FrameHasExtension(const XrExtensionProperties* available, uint32_t count, const char* name) {
++	for (uint32_t i = 0; i < count; ++i) {
++		if (strcmp(available[i].extensionName, name) == 0) return true;
++	}
++	return false;
++}
++
++static int VR_FrameExtensions(const char** extensions) {
++	uint32_t count = 0;
++	if (XR_FAILED(xrEnumerateInstanceExtensionProperties(NULL, 0, &count, NULL)) || !count) return 0;
++	XrExtensionProperties* available = calloc(count, sizeof(*available));
++	if (!available) return 0;
++	for (uint32_t i = 0; i < count; ++i) available[i].type = XR_TYPE_EXTENSION_PROPERTIES;
++	int enabled = 0;
++	if (XR_SUCCEEDED(xrEnumerateInstanceExtensionProperties(NULL, count, &count, available)) &&
++		VR_FrameHasExtension(available, count, XR_KHR_OPENGL_ES_ENABLE_EXTENSION_NAME)) {
++		extensions[enabled++] = XR_KHR_OPENGL_ES_ENABLE_EXTENSION_NAME;
++		bool androidContext = VR_FrameHasExtension(available, count, XR_KHR_ANDROID_CREATE_INSTANCE_EXTENSION_NAME);
++		VR_SetPlatformFLag(VR_PLATFORM_EXTENSION_INSTANCE, androidContext);
++		if (androidContext) extensions[enabled++] = XR_KHR_ANDROID_CREATE_INSTANCE_EXTENSION_NAME;
++		frameCylinderEnabled = VR_FrameHasExtension(available, count, XR_KHR_COMPOSITION_LAYER_CYLINDER_EXTENSION_NAME);
++		if (frameCylinderEnabled) extensions[enabled++] = XR_KHR_COMPOSITION_LAYER_CYLINDER_EXTENSION_NAME;
++		frameControllerEnabled = VR_FrameHasExtension(available, count, frameControllerExtension);
++		if (frameControllerEnabled) extensions[enabled++] = frameControllerExtension;
++	}
++	free(available);
++	return enabled;
++}
++#endif
++
+ /*
+ Maps an OpenXR system name onto a Quest generation, which selects questN_default.cfg.
+ Meta reports names such as "Oculus Quest2" and "Meta Quest 3". Quest Pro carries the same
+@@ -61,7 +99,7 @@ void VR_Init( void* system, const char* name, int version ) {
+ 	ovrApp_Clear(&vr_engine.appState);
+ 
+ #ifdef ANDROID
+-	PFN_xrInitializeLoaderKHR xrInitializeLoaderKHR;
++	PFN_xrInitializeLoaderKHR xrInitializeLoaderKHR = NULL;
+ 	xrGetInstanceProcAddr(XR_NULL_HANDLE, "xrInitializeLoaderKHR", (PFN_xrVoidFunction*)&xrInitializeLoaderKHR);
+ 	if (xrInitializeLoaderKHR != NULL) {
+ 		ovrJava* java = (ovrJava*)system;
+@@ -71,12 +109,28 @@ void VR_Init( void* system, const char* name, int version ) {
+ 		loaderInitializeInfo.next = NULL;
+ 		loaderInitializeInfo.applicationVM = java->Vm;
+ 		loaderInitializeInfo.applicationContext = java->ActivityObject;
+-		xrInitializeLoaderKHR((XrLoaderInitInfoBaseHeaderKHR*)&loaderInitializeInfo);
++		XrResult loaderResult = xrInitializeLoaderKHR((XrLoaderInitInfoBaseHeaderKHR*)&loaderInitializeInfo);
++#ifdef DOOM3_STEAM_FRAME
++		if (XR_FAILED(loaderResult)) {
++			ALOGE("Steam Frame OpenXR loader initialization failed: %d", loaderResult);
++			exit(EXIT_FAILURE);
++		}
++#else
++		(void)loaderResult;
++#endif
+ 	}
+ #endif
+ 
+ 	int extensionsCount = 0;
+ 	const char* extensions[32];
++#ifdef DOOM3_STEAM_FRAME
++	extensionsCount = VR_FrameExtensions(extensions);
++	if (extensionsCount == 0) {
++		ALOGE("Steam Frame OpenXR runtime is missing OpenGL ES support");
++		exit(EXIT_FAILURE);
++	}
++	for (int i = 0; i < extensionsCount; ++i) ALOGV("Enabled %s", extensions[i]);
++#else
+ 	extensions[extensionsCount++] = XR_KHR_COMPOSITION_LAYER_CYLINDER_EXTENSION_NAME;
+ #ifdef ANDROID
+ 	extensions[extensionsCount++] = XR_KHR_OPENGL_ES_ENABLE_EXTENSION_NAME;
+@@ -96,6 +150,7 @@ void VR_Init( void* system, const char* name, int version ) {
+ 	if (VR_GetPlatformFlag(VR_PLATFORM_EXTENSION_REFRESH)) {
+ 		extensions[extensionsCount++] = XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME;
+ 	}
++#endif
+ #endif
+ 
+ 	// Create the OpenXR instance.
+diff --git a/app/src/main/jni/Doom3Quest/VrBase.h b/app/src/main/jni/Doom3Quest/VrBase.h
+index 0d04cb7..0e7f027 100644
+--- a/app/src/main/jni/Doom3Quest/VrBase.h
++++ b/app/src/main/jni/Doom3Quest/VrBase.h
+@@ -55,8 +55,16 @@ enum { ovrMaxNumEyes = 2 };
+ typedef union {
+ 	XrCompositionLayerProjection Projection;
+ 	XrCompositionLayerCylinderKHR Cylinder;
++#ifdef DOOM3_STEAM_FRAME
++	XrCompositionLayerQuad Quad;
++#endif
+ } ovrCompositorLayer_Union;
+ 
++#ifdef DOOM3_STEAM_FRAME
++bool VR_FrameControllerEnabled(void);
++bool VR_FrameCylinderEnabled(void);
++#endif
++
+ typedef struct {
+ 	XrSwapchain Handle;
+ 	uint32_t Width;
+diff --git a/app/src/main/jni/Doom3Quest/VrFrameBindings.inc b/app/src/main/jni/Doom3Quest/VrFrameBindings.inc
+new file mode 100644
+index 0000000..cbdc6b9
+--- /dev/null
++++ b/app/src/main/jni/Doom3Quest/VrFrameBindings.inc
+@@ -0,0 +1,43 @@
++// VrFrameBindings.inc - Valve Frame interaction profile bindings.
++// Included from VrInput.c after the action globals and the
++// ActionSuggestedBinding(XrAction, const char*) helper.
++
++static XrResult SuggestFrameBindings(XrInstance instance)
++{
++    XrPath profilePath = XR_NULL_PATH;
++    XrResult result = xrStringToPath(instance,
++        "/interaction_profiles/valve/frame_controller_valve", &profilePath);
++    if (result != XR_SUCCESS) {
++        return result;
++    }
++
++    const XrActionSuggestedBinding bindings[] = {
++        ActionSuggestedBinding(indexLeftAction, "/user/hand/left/input/trigger/value"),
++        ActionSuggestedBinding(indexRightAction, "/user/hand/right/input/trigger/value"),
++        ActionSuggestedBinding(gripLeftAction, "/user/hand/left/input/squeeze/value"),
++        ActionSuggestedBinding(gripRightAction, "/user/hand/right/input/squeeze/value"),
++        ActionSuggestedBinding(moveOnLeftJoystickAction, "/user/hand/left/input/thumbstick"),
++        ActionSuggestedBinding(moveOnRightJoystickAction, "/user/hand/right/input/thumbstick"),
++        ActionSuggestedBinding(thumbstickLeftClickAction, "/user/hand/left/input/thumbstick/click"),
++        ActionSuggestedBinding(thumbstickRightClickAction, "/user/hand/right/input/thumbstick/click"),
++        ActionSuggestedBinding(buttonAAction, "/user/hand/right/input/a/click"),
++        ActionSuggestedBinding(buttonBAction, "/user/hand/right/input/b/click"),
++        ActionSuggestedBinding(buttonXAction, "/user/hand/right/input/x/click"),
++        ActionSuggestedBinding(buttonYAction, "/user/hand/right/input/y/click"),
++        ActionSuggestedBinding(menuAction, "/user/hand/right/input/menu/click"),
++        ActionSuggestedBinding(handPoseLeftAction, "/user/hand/left/input/aim/pose"),
++        ActionSuggestedBinding(handPoseRightAction, "/user/hand/right/input/aim/pose"),
++        ActionSuggestedBinding(vibrateLeftFeedback, "/user/hand/left/output/haptic"),
++        ActionSuggestedBinding(vibrateRightFeedback, "/user/hand/right/output/haptic"),
++    };
++
++    XrInteractionProfileSuggestedBinding suggested = {
++        XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING,
++    };
++    suggested.interactionProfile = profilePath;
++    suggested.suggestedBindings = bindings;
++    suggested.countSuggestedBindings =
++        (uint32_t)(sizeof(bindings) / sizeof(bindings[0]));
++
++    return xrSuggestInteractionProfileBindings(instance, &suggested);
++}
+diff --git a/app/src/main/jni/Doom3Quest/VrFramebuffer.c b/app/src/main/jni/Doom3Quest/VrFramebuffer.c
+index 0e7e5bb..22216f7 100644
+--- a/app/src/main/jni/Doom3Quest/VrFramebuffer.c
++++ b/app/src/main/jni/Doom3Quest/VrFramebuffer.c
+@@ -1,6 +1,7 @@
+ #include "VrFramebuffer.h"
+ #include "SDL_opengl.h"
+ 
++#include <stdlib.h>
+ 
+ #if !defined(_WIN32)
+ #include <pthread.h>
+@@ -241,7 +242,29 @@ bool ovrFramebuffer_Create(
+ 	// Create the color swapchain.
+ 	swapChainCreateInfo.format = GL_SRGB8_ALPHA8;
+ 	swapChainCreateInfo.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT;
++#ifdef DOOM3_STEAM_FRAME
++	uint32_t formatCount = 0;
++	if (XR_FAILED(xrEnumerateSwapchainFormats(session, 0, &formatCount, NULL)) || !formatCount) {
++		ALOGE("Steam Frame OpenXR returned no color formats");
++		return false;
++	}
++	int64_t *formats = malloc(formatCount * sizeof(*formats));
++	if (!formats) return false;
++	bool srgbAvailable = false;
++	if (XR_SUCCEEDED(xrEnumerateSwapchainFormats(session, formatCount, &formatCount, formats))) {
++		for (uint32_t i = 0; i < formatCount; ++i) {
++			if (formats[i] == GL_SRGB8_ALPHA8) srgbAvailable = true;
++		}
++	}
++	free(formats);
++	if (!srgbAvailable || XR_FAILED(xrCreateSwapchain(session, &swapChainCreateInfo, &frameBuffer->ColorSwapChain.Handle))) {
++		ALOGE("Steam Frame could not create the sRGB OpenXR eye swapchain");
++		return false;
++	}
++	ALOGV("Steam Frame sRGB eyes %d x %d, %u samples", width, height, swapChainCreateInfo.sampleCount);
++#else
+ 	OXR(xrCreateSwapchain(session, &swapChainCreateInfo, &frameBuffer->ColorSwapChain.Handle));
++#endif
+ 
+ 	// Get the number of swapchain images.
+ 	OXR(xrEnumerateSwapchainImages(
+@@ -467,6 +490,9 @@ void ovrFramebuffer_Acquire(ovrFramebuffer* frameBuffer) {
+ }
+ 
+ void ovrFramebuffer_Release(ovrFramebuffer* frameBuffer) {
++#ifdef DOOM3_STEAM_FRAME
++	glFinish();
++#endif
+ 	XrSwapchainImageReleaseInfo releaseInfo = {XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO, NULL};
+ 	OXR(xrReleaseSwapchainImage(frameBuffer->ColorSwapChain.Handle, &releaseInfo));
+ }
+@@ -491,13 +517,18 @@ void ovrRenderer_Create(
+ 		int suggestedEyeTextureHeight,
+ 		int multisamples) {
+ 	// Create the frame buffers.
+-	ovrFramebuffer_Create(
++	bool created = ovrFramebuffer_Create(
+ 			session,
+ 			&renderer->FrameBuffer,
+ 			useMultiview,
+ 			suggestedEyeTextureWidth,
+ 			suggestedEyeTextureHeight,
+ 			multisamples);
++#ifdef DOOM3_STEAM_FRAME
++	if (!created) exit(EXIT_FAILURE);
++#else
++	(void)created;
++#endif
+ }
+ 
+ void ovrRenderer_Destroy(ovrRenderer* renderer) {
+diff --git a/app/src/main/jni/Doom3Quest/VrInput.c b/app/src/main/jni/Doom3Quest/VrInput.c
+index 6549d4a..f0dff77 100644
+--- a/app/src/main/jni/Doom3Quest/VrInput.c
++++ b/app/src/main/jni/Doom3Quest/VrInput.c
+@@ -195,6 +195,10 @@ XrActionStateVector2f GetActionStateVector2(XrAction action) {
+ 	return state;
+ }
+ 
++#ifdef DOOM3_STEAM_FRAME
++#include "VrFrameBindings.inc"
++#endif
++
+ void IN_VRInit( engine_t *engine ) {
+ 	if (inputInitialized)
+ 		return;
+@@ -223,6 +227,12 @@ void IN_VRInit( engine_t *engine ) {
+ 	handPoseRightAction = CreateAction(runningActionSet, XR_ACTION_TYPE_POSE_INPUT, "hand_pose_right", NULL, 1, &rightHandPath);
+ 
+ 	XrPath interactionProfilePath = XR_NULL_PATH;
++#ifdef DOOM3_STEAM_FRAME
++	if (VR_FrameControllerEnabled()) {
++		XrResult result = SuggestFrameBindings(engine->appState.Instance);
++		ALOGV("Steam Frame controller binding result: %d", result);
++	}
++#endif
+ 	if (VR_GetPlatformFlag(VR_PLATFORM_CONTROLLER_QUEST)) {
+ 		OXR(xrStringToPath(engine->appState.Instance, "/interaction_profiles/oculus/touch_controller", &interactionProfilePath));
+ 	} else if (VR_GetPlatformFlag(VR_PLATFORM_CONTROLLER_PICO)) {
+@@ -265,7 +275,12 @@ void IN_VRInit( engine_t *engine ) {
+ 	suggestedBindings.interactionProfile = interactionProfilePath;
+ 	suggestedBindings.suggestedBindings = bindings;
+ 	suggestedBindings.countSuggestedBindings = currBinding;
++#ifdef DOOM3_STEAM_FRAME
++	XrResult fallbackResult = xrSuggestInteractionProfileBindings(engine->appState.Instance, &suggestedBindings);
++	ALOGV("Steam Frame Touch fallback binding result: %d", fallbackResult);
++#else
+ 	OXR(xrSuggestInteractionProfileBindings(engine->appState.Instance, &suggestedBindings));
++#endif
+ 
+ 	// Attach actions
+ 	XrSessionActionSetsAttachInfo attachInfo = {};
+@@ -348,6 +363,19 @@ void IN_VRInputFrame( engine_t* engine ) {
+ 	syncInfo.countActiveActionSets = 1;
+ 	syncInfo.activeActionSets = &activeActionSet;
+ 	OXR(xrSyncActions(engine->appState.Session, &syncInfo));
++#ifdef DOOM3_STEAM_FRAME
++	static XrPath lastProfile = XR_NULL_PATH;
++	XrInteractionProfileState profile = { XR_TYPE_INTERACTION_PROFILE_STATE };
++	if (XR_SUCCEEDED(xrGetCurrentInteractionProfile(engine->appState.Session, rightHandPath, &profile)) &&
++		profile.interactionProfile != XR_NULL_PATH && profile.interactionProfile != lastProfile) {
++		lastProfile = profile.interactionProfile;
++		char path[XR_MAX_PATH_LENGTH];
++		uint32_t length;
++		if (XR_SUCCEEDED(xrPathToString(engine->appState.Instance, lastProfile, sizeof(path), &length, path))) {
++			ALOGV("Steam Frame active profile: %s", path);
++		}
++	}
++#endif
+ 
+ 	// query input action states
+ 	XrActionStateGetInfo getInfo = {};
+diff --git a/app/src/main/jni/Doom3Quest/VrRenderer.c b/app/src/main/jni/Doom3Quest/VrRenderer.c
+index b8d79be..dbb70d5 100644
+--- a/app/src/main/jni/Doom3Quest/VrRenderer.c
++++ b/app/src/main/jni/Doom3Quest/VrRenderer.c
+@@ -364,7 +364,14 @@ bool VR_WaitFrame( engine_t* engine ) {
+ 	XrFrameState frameState = {};
+ 	frameState.type = XR_TYPE_FRAME_STATE;
+ 	frameState.next = NULL;
++#ifdef DOOM3_STEAM_FRAME
++	if (XR_FAILED(xrWaitFrame(engine->appState.Session, NULL, &frameState))) {
++		renderFrameValid = false;
++		return false;
++	}
++#else
+ 	OXR(xrWaitFrame(engine->appState.Session, 0, &frameState));
++#endif
+ 
+ 	renderDisplayTime = frameState.predictedDisplayTime;
+ 	renderShouldRender = frameState.shouldRender;
+@@ -393,7 +400,15 @@ void VR_BeginFrame( engine_t* engine ) {
+ 	XrFrameBeginInfo beginFrameDesc = {};
+ 	beginFrameDesc.type = XR_TYPE_FRAME_BEGIN_INFO;
+ 	beginFrameDesc.next = NULL;
++#ifdef DOOM3_STEAM_FRAME
++	if (XR_FAILED(xrBeginFrame(engine->appState.Session, &beginFrameDesc))) {
++		renderFrameValid = false;
++		return;
++	}
++	if (!renderShouldRender) return;
++#else
+ 	OXR(xrBeginFrame(engine->appState.Session, &beginFrameDesc));
++#endif
+ 
+ 	const vrFrameState_t* slot = &frameSlots[slotActive];
+ 	for (int eye = 0; eye < ovrMaxNumEyes; eye++) {
+@@ -408,6 +423,9 @@ void VR_EndFrame( engine_t* engine ) {
+ 	if (!renderFrameValid) {
+ 		return;
+ 	}
++#ifdef DOOM3_STEAM_FRAME
++	if (!renderShouldRender) return;
++#endif
+ 
+ 	VR_BindFramebuffer(engine);
+ 
+@@ -510,6 +528,19 @@ void VR_FinishFrame( engine_t* engine ) {
+ 		cylinder_layer.aspectRatio = VR_GetConfigFloat(VR_CONFIG_CANVAS_ASPECT);
+ 
+ 		// Build the cylinder layer
++#ifdef DOOM3_STEAM_FRAME
++		if (!VR_FrameCylinderEnabled()) {
++			const float width = 3.6f;
++			XrCompositionLayerQuad quad = { XR_TYPE_COMPOSITION_LAYER_QUAD };
++			quad.space = cylinder_layer.space;
++			quad.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
++			quad.subImage = cylinder_layer.subImage;
++			quad.pose = cylinder_layer.pose;
++			quad.pose.position.y = pose[0].position.y - 0.25f;
++			quad.size = (XrExtent2Df){ width, width / cylinder_layer.aspectRatio };
++			layerUnion[layerCount++].Quad = quad;
++		} else
++#endif
+ 		if (vrMode == VR_MODE_MONO_SCREEN) {
+ 			cylinder_layer.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+ 			layerUnion[layerCount++].Cylinder = cylinder_layer;
+@@ -527,6 +558,9 @@ void VR_FinishFrame( engine_t* engine ) {
+ 	if (!renderShouldRender) {
+ 		layerCount = 0;
+ 	}
++#ifdef DOOM3_STEAM_FRAME
++	if (!frameSlots[slotActive].displayTime) layerCount = 0;
++#endif
+ 
+ 	// Compose the layers for this frame.
+ 	const XrCompositionLayerBaseHeader* layers[ovrMaxLayerCount] = {};
+@@ -566,6 +600,12 @@ void VR_SetConfigFloat(enum VRConfigFloat config, float value) {
+ 
+ void VR_BindFramebuffer(engine_t *engine) {
+ 	if (!initialized) return;
++#ifdef DOOM3_STEAM_FRAME
++	if (!renderFrameValid || !renderShouldRender) {
++		ovrFramebuffer_SetNone();
++		return;
++	}
++#endif
+ 	ovrFramebuffer_SetCurrent(&engine->appState.Renderer.FrameBuffer);
+ }
+ 
+@@ -574,6 +614,12 @@ XrPosef VR_GetView(int eye) {
+ }
+ 
+ int VR_GetRefreshRate() {
++#ifdef DOOM3_STEAM_FRAME
++	pthread_mutex_lock(&frameLock);
++	XrDuration period = lastWaitPeriod;
++	pthread_mutex_unlock(&frameLock);
++	return period > 0 ? (int)((1000000000LL + period / 2) / period) : 72;
++#else
+ 	if (VR_GetPlatformFlag(VR_PLATFORM_EXTENSION_REFRESH)) {
+ 		if (!pfnGetDisplayRefreshRate) {
+ 			OXR(xrGetInstanceProcAddr(
+@@ -587,6 +633,7 @@ int VR_GetRefreshRate() {
+ 		return (int)currentDisplayRefreshRate;
+ 	}
+ 	return 72;
++#endif
+ }
+ 
+ static bool VR_IsRefreshRateSupported(int refresh) {
+@@ -652,4 +699,4 @@ int VR_ConsumePendingRefreshRate( void ) {
+ 	pendingRefreshRate = 0;
+ 	pthread_mutex_unlock(&frameLock);
+ 	return refresh;
+-}
+\ No newline at end of file
++}
+diff --git a/app/src/main/jni/d3es-multithread-master/neo/framework/FileSystem.cpp b/app/src/main/jni/d3es-multithread-master/neo/framework/FileSystem.cpp
+index 4f7e473..24a55c0 100644
+--- a/app/src/main/jni/d3es-multithread-master/neo/framework/FileSystem.cpp
++++ b/app/src/main/jni/d3es-multithread-master/neo/framework/FileSystem.cpp
+@@ -2083,6 +2083,21 @@ void idFileSystemLocal::AddGameDirectory( const char *path, const char *dir ) {
+ 	idStr			pakfile;
+ 	idStrList		pakfiles;
+ 
++#ifdef DOOM3_STEAM_FRAME
++	idStr actualDir;
++	if ( fs_cdpath.GetString()[0] && idStr::Cmp( path, fs_cdpath.GetString() ) == 0 ) {
++		idStrList folders;
++		ListOSFiles( path, "/", folders );
++		for ( int index = 0; index < folders.Num(); ++index ) {
++			if ( folders[index].Icmp( dir ) == 0 ) {
++				actualDir = folders[index];
++				dir = actualDir.c_str();
++				break;
++			}
++		}
++	}
++#endif
++
+ 	// check if the search path already exists
+ 	for ( search = searchPaths; search; search = search->next ) {
+ 		// if this element is a pak file
+@@ -2666,6 +2681,18 @@ void idFileSystemLocal::Init( void ) {
+ 	common->StartupVariable( "fs_restrict", false );
+ 	common->StartupVariable( "fs_searchAddons", false );
+ 
++#ifdef DOOM3_STEAM_FRAME
++	// Use the engine's lower-priority read path for retail or demo data. Keep the
++	// bundled VR overrides and the paths used for writes in Documents.
++	const char *frameSupport = getenv( "DOOM3_FRAME_SUPPORT" );
++	const char *frameData = getenv( "DOOM3_FRAME_DATA" );
++	if ( frameSupport && *frameSupport && frameData && *frameData ) {
++		fs_basepath.SetString( frameSupport );
++		fs_cdpath.SetString( frameData );
++		fs_copyfiles.SetInteger( 0 );
++	}
++#endif
++
+ 	idStr path;
+ 	if (fs_basepath.GetString()[0] == '\0' && Sys_GetPath(PATH_BASE, path))
+ 		fs_basepath.SetString(path);
+diff --git a/app/src/main/jni/d3es-multithread-master/neo/mobile/Android.mk b/app/src/main/jni/d3es-multithread-master/neo/mobile/Android.mk
+index fda205c..7cfc6f7 100644
+--- a/app/src/main/jni/d3es-multithread-master/neo/mobile/Android.mk
++++ b/app/src/main/jni/d3es-multithread-master/neo/mobile/Android.mk
+@@ -338,6 +338,7 @@ LOCAL_SRC_FILES = $(SRC_ANDROID) \
+ LOCAL_SHARED_LIBRARIES := openal SDL2 libvorbis libogg
+ LOCAL_STATIC_LIBRARIES := jpeg
+ 
+-LOCAL_LDLIBS :=  -llog -lm  -lEGL -landroid -lGLESv3 -lz $(TOP_DIR)/OpenXR/android/arm64-v8a/libopenxr_loader.so
++DOOM3_OPENXR_LOADER ?= $(TOP_DIR)/OpenXR/android/arm64-v8a/libopenxr_loader.so
++LOCAL_LDLIBS := -llog -lm -lEGL -landroid -lGLESv3 -lz $(DOOM3_OPENXR_LOADER)
+ 
+-include $(BUILD_SHARED_LIBRARY)
+\ No newline at end of file
++include $(BUILD_SHARED_LIBRARY)
+diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
+index 73e2b8a..4cf875a 100644
+--- a/app/src/main/res/values/strings.xml
++++ b/app/src/main/res/values/strings.xml
+@@ -6,5 +6,7 @@
+ <resources>
+     <!-- Simple strings. -->
+     <string name="doom3quest">Doom3Quest</string>
++    <string name="frame_data_missing_title">Doom 3 Game Files Required</string>
++    <string name="frame_data_missing_message">Install the original Doom 3 on the Frame through Steam, or put its base folder in Documents/Doom3Quest.</string>
+ 
+ </resources>
+diff --git a/docs/STEAM_FRAME.md b/docs/STEAM_FRAME.md
+new file mode 100644
+index 0000000..3deabcb
+--- /dev/null
++++ b/docs/STEAM_FRAME.md
+@@ -0,0 +1,25 @@
++# Doom3Quest on Steam Frame
++
++The `frame` Android build runs Doom3Quest's ARM64 OpenXR and GLES renderer in Lepton. The APK has its own package ID, `com.drbeef.doom3quest.frame`.
++
++## Build
++
++Use a Linux x86-64 shell or WSL with JDK 17, Android SDK platform 32, Build Tools 34.0.0, and NDK 23.1.7779620. Set `JAVA_HOME` and `ANDROID_HOME` to those installations.
++
++```sh
++bash ./gradlew :app:assembleFrame
++```
++
++The Frame build downloads the Khronos OpenXR 1.1.63 loader from Maven Central and checks its SHA-256. The APK is `app/build/outputs/apk/frame/app-frame.apk`.
++
++Add the APK to the Frame's Steam library with the Lepton compatibility tool and start it through Steam for OpenXR input. The build uses the runtime's recommended eye size with one sample per pixel and follows the refresh rate Steam selects for the shortcut.
++
++## Game files
++
++Install the original Doom 3 in a Steam library on the Frame. The APK looks in the mounted Steam library and checks other libraries listed in `libraryfolders.vdf`. It reads the original `base/pak000.pk4` through `base/pak008.pk4` in place. The Doom 3 BFG Edition uses different game archives.
++
++You can also put your own original archives in `~/Documents/Doom3Quest/base` on the Frame. Config, saves and Doom3Quest's VR support packages live under `~/Documents/Doom3Quest`.
++
++## Build checks
++
++I checked the Frame APK for its Android 11 minimum, ARM64 libraries, pinned OpenXR loader and VR support archives. The Steam lookup found a complete original install in a second library, handled mixed-case names and skipped both incomplete installs and BFG. I checked all 17 suggested paths against the established Frame controller profile.
