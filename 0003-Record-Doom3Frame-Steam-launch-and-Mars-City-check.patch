@@ -1,0 +1,23 @@
+From ad4e41c2a18f4f547586b45c6fe0e6470ce63168 Mon Sep 17 00:00:00 2001
+From: Madison <astromaddie@gmail.com>
+Date: Sat, 12 Dec 2026 08:34:28 +0900
+Subject: [PATCH] Record Doom3Frame Steam launch and Mars City check
+
+---
+ docs/STEAM_FRAME.md | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/docs/STEAM_FRAME.md b/docs/STEAM_FRAME.md
+index faf720e..22f8f91 100644
+--- a/docs/STEAM_FRAME.md
++++ b/docs/STEAM_FRAME.md
+@@ -23,3 +23,9 @@ You can also put your own original archives in `~/Documents/Doom3Quest/base` on
+ ## Build checks
+ 
+ I checked the Frame APK for its Android 11 minimum, ARM64 libraries, pinned OpenXR loader and VR support archives. The Steam lookup found a complete original install in a second library, handled mixed-case names and skipped both incomplete installs and BFG. I checked all 17 suggested paths against the established Frame controller profile.
++
++## Steam Frame Check
++
++On 2026-12-12 I launched the `de6d5fe` APK from a regular Steam shortcut using Lepton. It opened all nine original Doom 3 paks from the Steam install in place. SteamVR created a swapchain, focused the OpenXR session and accepted the Frame controller bindings.
++
++I ran a second launch with `+map game/mars_city1`. Mars City loaded and the engine logged 1,969 spawned entities. It reported a missing `guis/weapons/vrstatgui.gui` and used defaults for several sounds. The normal command line and headset audio were restored after the test.
