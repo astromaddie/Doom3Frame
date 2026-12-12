@@ -1,0 +1,479 @@
+From 67ace280f26bdf39cb3a14c5c98e67f3f272830f Mon Sep 17 00:00:00 2001
+From: Madison <astromaddie@gmail.com>
+Date: Sat, 12 Dec 2026 09:26:24 +0900
+Subject: [PATCH] Map the remaining Frame controls and stabilize high-refresh
+ VR
+
+---
+ .gitignore                                    |  1 +
+ .../main/jni/Doom3Quest/VrFrameBindings.inc   | 72 ++++++++++++++++++-
+ app/src/main/jni/Doom3Quest/VrInput.c         | 13 +++-
+ app/src/main/jni/Doom3Quest/VrMath.c          |  7 ++
+ app/src/main/jni/Doom3Quest/VrMath.h          |  2 +
+ app/src/main/jni/Doom3Quest/VrRenderer.c      | 31 +++++---
+ .../neo/framework/Common.cpp                  |  8 +++
+ .../neo/framework/Session.cpp                 |  7 +-
+ .../neo/game/Player.cpp                       | 27 +------
+ .../neo/game/physics/Physics_Player.cpp       |  6 ++
+ .../neo/renderer/RenderSystem_init.cpp        |  6 ++
+ .../neo/renderer/draw_gles3_multiview.cpp     | 12 ++--
+ .../neo/renderer/tr_render.cpp                |  3 +-
+ docs/STEAM_FRAME.md                           | 20 ++++++
+ native/launch.py                              |  1 -
+ native/package.py                             |  1 -
+ 16 files changed, 165 insertions(+), 52 deletions(-)
+
+diff --git a/.gitignore b/.gitignore
+index 96297c4..615cb7b 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -34,3 +34,4 @@ keystore.properties
+ .gradle
+ app/src/main/assets/pak*.pk4
+ local.properties
++/dist/*.tar.gz
+diff --git a/app/src/main/jni/Doom3Quest/VrFrameBindings.inc b/app/src/main/jni/Doom3Quest/VrFrameBindings.inc
+index cbdc6b9..41858ad 100644
+--- a/app/src/main/jni/Doom3Quest/VrFrameBindings.inc
++++ b/app/src/main/jni/Doom3Quest/VrFrameBindings.inc
+@@ -2,6 +2,61 @@
+ // Included from VrInput.c after the action globals and the
+ // ActionSuggestedBinding(XrAction, const char*) helper.
+ 
++#include "doomkeys.h"
++
++extern bool inMenu;
++extern bool inCinematic;
++extern bool objectiveSystemActive;
++void Android_SetImpulse(int impulse);
++
++static struct {
++    const char *name, *label, *path;
++    int impulse;
++    XrAction action;
++} frameButtons[] = {
++    {"previous_weapon", "Previous weapon", "/user/hand/left/input/bumper/click", UB_IMPULSE15},
++    {"next_weapon", "Next weapon", "/user/hand/right/input/bumper/click", UB_IMPULSE14},
++    {"flashlight", "Toggle flashlight", "/user/hand/left/input/dpad_up/click", UB_IMPULSE16},
++    {"reload", "Reload weapon", "/user/hand/left/input/dpad_down/click", UB_IMPULSE13},
++    {"pistol", "Select pistol", "/user/hand/left/input/dpad_left/click", UB_IMPULSE2},
++    {"shotgun", "Select shotgun", "/user/hand/left/input/dpad_right/click", UB_IMPULSE3}
++};
++#define FRAME_BUTTON_COUNT (sizeof(frameButtons) / sizeof(frameButtons[0]))
++static XrAction frameView;
++static bool frameButtonsBound;
++
++static bool PollFrameButtons(void)
++{
++    static XrTime viewStart;
++    static bool viewInMenu;
++    if (!frameButtonsBound) return false;
++    for (size_t i = 0; i < FRAME_BUTTON_COUNT; ++i) {
++        XrActionStateBoolean s = GetActionStateBoolean(frameButtons[i].action);
++        if (s.isActive && s.changedSinceLastSync && s.currentState && !inMenu && !inCinematic && !objectiveSystemActive)
++            Android_SetImpulse(frameButtons[i].impulse);
++    }
++    XrActionStateBoolean view = GetActionStateBoolean(frameView);
++    if (!view.isActive) {
++        viewStart = 0;
++        viewInMenu = false;
++        return false;
++    }
++    if (view.changedSinceLastSync && view.currentState) {
++        viewStart = view.lastChangeTime;
++        viewInMenu = inMenu;
++    }
++    if (!viewInMenu && viewStart && !inMenu && !inCinematic) {
++        if (view.currentState && vrGameDisplayTime - viewStart >= 1000000000LL) {
++            Android_SetImpulse(UB_IMPULSE32);
++            viewStart = 0;
++        } else if (view.changedSinceLastSync && !view.currentState) {
++            Android_SetImpulse(UB_IMPULSE19);
++        }
++    }
++    if (!view.currentState) viewStart = 0;
++    return view.currentState && viewInMenu;
++}
++
+ static XrResult SuggestFrameBindings(XrInstance instance)
+ {
+     XrPath profilePath = XR_NULL_PATH;
+@@ -11,7 +66,7 @@ static XrResult SuggestFrameBindings(XrInstance instance)
+         return result;
+     }
+ 
+-    const XrActionSuggestedBinding bindings[] = {
++    const XrActionSuggestedBinding existing[] = {
+         ActionSuggestedBinding(indexLeftAction, "/user/hand/left/input/trigger/value"),
+         ActionSuggestedBinding(indexRightAction, "/user/hand/right/input/trigger/value"),
+         ActionSuggestedBinding(gripLeftAction, "/user/hand/left/input/squeeze/value"),
+@@ -31,6 +86,17 @@ static XrResult SuggestFrameBindings(XrInstance instance)
+         ActionSuggestedBinding(vibrateRightFeedback, "/user/hand/right/output/haptic"),
+     };
+ 
++    enum { existingCount = sizeof(existing) / sizeof(existing[0]) };
++    XrActionSuggestedBinding bindings[existingCount + FRAME_BUTTON_COUNT + 1];
++    memcpy(bindings, existing, sizeof(existing));
++    for (size_t i = 0; i < FRAME_BUTTON_COUNT; ++i) {
++        frameButtons[i].action = CreateAction(runningActionSet, XR_ACTION_TYPE_BOOLEAN_INPUT,
++            frameButtons[i].name, frameButtons[i].label, 0, NULL);
++        bindings[existingCount + i] = ActionSuggestedBinding(frameButtons[i].action, frameButtons[i].path);
++    }
++    frameView = CreateAction(runningActionSet, XR_ACTION_TYPE_BOOLEAN_INPUT, "view", "PDA, back or recenter", 0, NULL);
++    bindings[existingCount + FRAME_BUTTON_COUNT] = ActionSuggestedBinding(frameView, "/user/hand/left/input/view/click");
++
+     XrInteractionProfileSuggestedBinding suggested = {
+         XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING,
+     };
+@@ -39,5 +105,7 @@ static XrResult SuggestFrameBindings(XrInstance instance)
+     suggested.countSuggestedBindings =
+         (uint32_t)(sizeof(bindings) / sizeof(bindings[0]));
+ 
+-    return xrSuggestInteractionProfileBindings(instance, &suggested);
++    result = xrSuggestInteractionProfileBindings(instance, &suggested);
++    frameButtonsBound = XR_SUCCEEDED(result);
++    return result;
+ }
+diff --git a/app/src/main/jni/Doom3Quest/VrInput.c b/app/src/main/jni/Doom3Quest/VrInput.c
+index 6f5db11..70f8108 100644
+--- a/app/src/main/jni/Doom3Quest/VrInput.c
++++ b/app/src/main/jni/Doom3Quest/VrInput.c
+@@ -393,6 +393,9 @@ void IN_VRInputFrame( engine_t* engine ) {
+ 
+ 	//button mapping
+ 	lButtons = 0;
++#ifdef DOOM3_STEAM_FRAME
++	if (PollFrameButtons()) lButtons |= ovrButton_Enter;
++#endif
+ 	if (GetActionStateBoolean(menuAction).currentState) lButtons |= ovrButton_Enter;
+ 	if (GetActionStateBoolean(buttonXAction).currentState) lButtons |= ovrButton_X;
+ 	if (GetActionStateBoolean(buttonYAction).currentState) lButtons |= ovrButton_Y;
+@@ -443,6 +446,12 @@ XrPosef IN_VRGetPose( int controllerIndex ) {
+ 	XrSpaceLocation loc = {};
+ 	loc.type = XR_TYPE_SPACE_LOCATION;
+ 	XrSpace aimSpace[] = { leftControllerAimSpace, rightControllerAimSpace };
+-	xrLocateSpace(aimSpace[controllerIndex], engine->appState.CurrentSpace, vrGameDisplayTime, &loc);
+-	return loc.pose;
++	static XrPosef lastValid[2] = { { { 0, 0, 0, 1 } }, { { 0, 0, 0, 1 } } };
++	const XrSpaceLocationFlags required = XR_SPACE_LOCATION_ORIENTATION_VALID_BIT | XR_SPACE_LOCATION_POSITION_VALID_BIT;
++	if (aimSpace[controllerIndex] && vrGameDisplayTime > 0 &&
++		XR_SUCCEEDED(xrLocateSpace(aimSpace[controllerIndex], engine->appState.CurrentSpace, vrGameDisplayTime, &loc)) &&
++		(loc.locationFlags & required) == required && VR_ValidPose(&loc.pose)) {
++		lastValid[controllerIndex] = loc.pose;
++	}
++	return lastValid[controllerIndex];
+ }
+diff --git a/app/src/main/jni/Doom3Quest/VrMath.c b/app/src/main/jni/Doom3Quest/VrMath.c
+index fb6ae4f..75ca2d9 100644
+--- a/app/src/main/jni/Doom3Quest/VrMath.c
++++ b/app/src/main/jni/Doom3Quest/VrMath.c
+@@ -4,6 +4,13 @@
+ #include "VrMath.h"
+ #include "mathlib.h"
+ 
++bool VR_ValidPose(const XrPosef *pose) {
++	const XrQuaternionf q = pose->orientation;
++	const float norm = q.x*q.x + q.y*q.y + q.z*q.z + q.w*q.w;
++	return norm > 0.99f && norm < 1.01f &&
++		isfinite(pose->position.x) && isfinite(pose->position.y) && isfinite(pose->position.z);
++}
++
+ float ToDegrees(float rad) {
+ 	return (float)(rad / M_PI * 180.0f);
+ }
+diff --git a/app/src/main/jni/Doom3Quest/VrMath.h b/app/src/main/jni/Doom3Quest/VrMath.h
+index 66509be..2f43d19 100644
+--- a/app/src/main/jni/Doom3Quest/VrMath.h
++++ b/app/src/main/jni/Doom3Quest/VrMath.h
+@@ -1,6 +1,7 @@
+ #pragma once
+ 
+ #include <math.h>
++#include <stdbool.h>
+ #include <openxr.h>
+ 
+ #ifndef EPSILON
+@@ -20,6 +21,7 @@ XrTime ToXrTime(const double timeInSeconds);
+ 
+ // XrPosef
+ XrPosef XrPosef_Identity();
++bool VR_ValidPose(const XrPosef *pose);
+ XrPosef XrPosef_Inverse(const XrPosef a);
+ 
+ // XrQuaternionf
+diff --git a/app/src/main/jni/Doom3Quest/VrRenderer.c b/app/src/main/jni/Doom3Quest/VrRenderer.c
+index 4ba2fb5..8f488e0 100644
+--- a/app/src/main/jni/Doom3Quest/VrRenderer.c
++++ b/app/src/main/jni/Doom3Quest/VrRenderer.c
+@@ -162,10 +162,15 @@ void VR_Recenter(engine_t* engine) {
+ 	if (engine->appState.CurrentSpace != XR_NULL_HANDLE) {
+ 		XrSpaceLocation loc = {};
+ 		loc.type = XR_TYPE_SPACE_LOCATION;
+-		OXR(xrLocateSpace(engine->appState.HeadSpace, engine->appState.CurrentSpace, renderDisplayTime, &loc));
+-		XrVector3f hmdangles = XrQuaternionf_ToEulerAngles(loc.pose.orientation);
+-
+-		VR_SetConfigFloat(VR_CONFIG_RECENTER_YAW, VR_GetConfigFloat(VR_CONFIG_RECENTER_YAW) + hmdangles.y);
++		if (XR_SUCCEEDED(xrLocateSpace(engine->appState.HeadSpace, engine->appState.CurrentSpace, renderDisplayTime, &loc)) &&
++			(loc.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT)) {
++			XrPosef rotation = XrPosef_Identity();
++			rotation.orientation = loc.pose.orientation;
++			if (VR_ValidPose(&rotation)) {
++				XrVector3f hmdangles = XrQuaternionf_ToEulerAngles(rotation.orientation);
++				VR_SetConfigFloat(VR_CONFIG_RECENTER_YAW, VR_GetConfigFloat(VR_CONFIG_RECENTER_YAW) + hmdangles.y);
++			}
++		}
+ 		float recenterYaw = ToRadians(VR_GetConfigFloat(VR_CONFIG_RECENTER_YAW));
+ 		spaceCreateInfo.poseInReferenceSpace.orientation.x = 0;
+ 		spaceCreateInfo.poseInReferenceSpace.orientation.y = sinf(recenterYaw / 2);
+@@ -301,13 +306,17 @@ bool VR_PollInput( engine_t* engine ) {
+ 	XrViewState viewState = {XR_TYPE_VIEW_STATE, NULL};
+ 	uint32_t projectionCapacityInput = ovrMaxNumEyes;
+ 	uint32_t projectionCountOutput = projectionCapacityInput;
+-	OXR(xrLocateViews(
+-			engine->appState.Session,
+-			&projectionInfo,
+-			&viewState,
+-			projectionCapacityInput,
+-			&projectionCountOutput,
+-			projections));
++	XrView views[ovrMaxNumEyes] = {};
++	for (int eye = 0; eye < ovrMaxNumEyes; ++eye) views[eye].type = XR_TYPE_VIEW;
++	const XrResult result = xrLocateViews(engine->appState.Session, &projectionInfo, &viewState,
++		projectionCapacityInput, &projectionCountOutput, views);
++	const XrViewStateFlags required = XR_VIEW_STATE_ORIENTATION_VALID_BIT | XR_VIEW_STATE_POSITION_VALID_BIT;
++	if (XR_FAILED(result) || projectionCountOutput != ovrMaxNumEyes || (viewState.viewStateFlags & required) != required ||
++		!VR_ValidPose(&views[0].pose) || !VR_ValidPose(&views[1].pose)) {
++		IN_VRInputFrame(engine);
++		return false;
++	}
++	memcpy(projections, views, sizeof(views));
+ 
+ 	// Update controllers
+ 	IN_VRInputFrame(engine);
+diff --git a/app/src/main/jni/d3es-multithread-master/neo/framework/Common.cpp b/app/src/main/jni/d3es-multithread-master/neo/framework/Common.cpp
+index 9365445..33bac94 100644
+--- a/app/src/main/jni/d3es-multithread-master/neo/framework/Common.cpp
++++ b/app/src/main/jni/d3es-multithread-master/neo/framework/Common.cpp
+@@ -2328,6 +2328,7 @@ void idCommonLocal::Frame( void ) {
+ 							  cvarSystem->GetCVarFloat("vr_msaa"),
+ 							  cvarSystem->GetCVarFloat("vr_supersampling"));
+ 
++#ifndef DOOM3_NATIVE_FRAME
+ 		{
+ 			static int lastTicMsec = 0;
+ 			int ticMsec = USERCMD_MSEC;
+@@ -2339,6 +2340,7 @@ void idCommonLocal::Frame( void ) {
+ 				lastTicMsec = ticMsec;
+ 			}
+ 		}
++#endif
+ 
+ 		if (game) {
+ 			game->SetVRClientInfo(pVRClientInfo);
+@@ -2354,7 +2356,11 @@ void idCommonLocal::Frame( void ) {
+ 
+ 		eventLoop->RunEventLoop();
+ 
++#ifdef DOOM3_NATIVE_FRAME
++		com_frameTime = Sys_Milliseconds();
++#else
+ 		com_frameTime += USERCMD_MSEC;
++#endif
+ 
+ 		idAsyncNetwork::RunFrame();
+ 
+@@ -2732,6 +2738,8 @@ bool idCommonLocal::IsInitialized( void ) const {
+ 
+ 
+ static unsigned int AsyncTimer(unsigned int interval, void *) {
++	// The callback polls at 1 ms and Async computes the current tick period.
++	// Keep this timer alive across compositor rate changes on SteamOS.
+ 	common->Async();
+ 	Sys_TriggerEvent(TRIGGER_EVENT_ONE);
+ 
+diff --git a/app/src/main/jni/d3es-multithread-master/neo/framework/Session.cpp b/app/src/main/jni/d3es-multithread-master/neo/framework/Session.cpp
+index ffcd724..a59a229 100644
+--- a/app/src/main/jni/d3es-multithread-master/neo/framework/Session.cpp
++++ b/app/src/main/jni/d3es-multithread-master/neo/framework/Session.cpp
+@@ -2648,7 +2648,12 @@ void idSessionLocal::Frame() {
+ 	}
+ 
+ 	// se how many tics we should have before continuing
+-	int	minTic = latchedTicNumber + 1;
++#ifdef DOOM3_NATIVE_FRAME
++	// The OpenXR wait on the render thread paces presentation, even between game tics.
++	int minTic = latchedTicNumber;
++#else
++	int minTic = latchedTicNumber + 1;
++#endif
+ 	if ( com_minTics.GetInteger() > 1 ) {
+ 		minTic = lastGameTic + com_minTics.GetInteger();
+ 	}
+diff --git a/app/src/main/jni/d3es-multithread-master/neo/game/Player.cpp b/app/src/main/jni/d3es-multithread-master/neo/game/Player.cpp
+index f2ada3f..b79f12a 100644
+--- a/app/src/main/jni/d3es-multithread-master/neo/game/Player.cpp
++++ b/app/src/main/jni/d3es-multithread-master/neo/game/Player.cpp
+@@ -15334,31 +15334,8 @@ void idPlayer::GetViewPos( idVec3 &origin, idMat3 &axis ) const {
+         GetViewPosVR( origin, axis );
+         return;
+     }
+-    //GBFIX DrBeef Old Code
+-	/*
+-	// if dead, fix the angle and don't add any kick
+-	if ( health <= 0 ) {
+-		angles.yaw = viewAngles.yaw;
+-		//angles.roll = 40;
+-		//angles.pitch = -15;
+-		axis = angles.ToMat3();
+-		origin = GetEyePosition();
+-	} else {
+-		origin = GetEyePosition() + viewBob;
+-		if (pVRClientInfo)
+-		{
+-			//Use pitch and roll from HMD
+-			angles.Set(pVRClientInfo->hmdorientation[PITCH], viewAngles.yaw, pVRClientInfo->hmdorientation[ROLL]);
+-		} else{
+-			angles = viewAngles + viewBobAngles + playerView.AngleOffset();
+-		}
+-
+-		axis = angles.ToMat3() * physicsObj.GetGravityAxis();
+-
+-		// adjust the origin based on the camera nodal distance (eye distance from neck)
+-		origin += physicsObj.GetGravityNormal() * g_viewNodalZ.GetFloat();
+-		origin += axis[0] * g_viewNodalX.GetFloat() + axis[2] * g_viewNodalZ.GetFloat();
+-	}*/
++	origin = GetEyePosition() + viewBob;
++	axis = (viewAngles + viewBobAngles + playerView.AngleOffset()).ToMat3() * physicsObj.GetGravityAxis();
+ }
+ 
+ /*
+diff --git a/app/src/main/jni/d3es-multithread-master/neo/game/physics/Physics_Player.cpp b/app/src/main/jni/d3es-multithread-master/neo/game/physics/Physics_Player.cpp
+index 5632e8b..2719566 100644
+--- a/app/src/main/jni/d3es-multithread-master/neo/game/physics/Physics_Player.cpp
++++ b/app/src/main/jni/d3es-multithread-master/neo/game/physics/Physics_Player.cpp
+@@ -1,3 +1,4 @@
++#include <cmath>
+ /*
+ ===========================================================================
+ 
+@@ -192,7 +193,12 @@ idVec3 idPhysics_Player::MotionMove( idVec3 &moveVelocity ) // bool gravity, boo
+ 	bool stepDown = true;
+ 	bool push = true;
+ 
++	if (!std::isfinite(moveVelocity.x) || !std::isfinite(moveVelocity.y) || !std::isfinite(moveVelocity.z) ||
++		moveVelocity == vec3_origin) {
++		return current.origin;
++	}
+ 	idVec3 mVel = moveVelocity;
++	endVelocity = mVel;
+ 
+ 	numbumps = 4;
+ 
+diff --git a/app/src/main/jni/d3es-multithread-master/neo/renderer/RenderSystem_init.cpp b/app/src/main/jni/d3es-multithread-master/neo/renderer/RenderSystem_init.cpp
+index 5235b3f..c154efd 100644
+--- a/app/src/main/jni/d3es-multithread-master/neo/renderer/RenderSystem_init.cpp
++++ b/app/src/main/jni/d3es-multithread-master/neo/renderer/RenderSystem_init.cpp
+@@ -1819,5 +1819,11 @@ float idRenderSystemLocal::GetFOV() const
+ 
+ int idRenderSystemLocal::GetRefresh() const
+ {
++#ifdef DOOM3_NATIVE_FRAME
++	// Physics, script timing and recorded camera playback share this clock.
++	// The compositor independently schedules each stereo submission.
++	return 60;
++#else
+ 	return Doom3Quest_GetRefresh();
++#endif
+ }
+diff --git a/app/src/main/jni/d3es-multithread-master/neo/renderer/draw_gles3_multiview.cpp b/app/src/main/jni/d3es-multithread-master/neo/renderer/draw_gles3_multiview.cpp
+index 56ae8df..891a654 100644
+--- a/app/src/main/jni/d3es-multithread-master/neo/renderer/draw_gles3_multiview.cpp
++++ b/app/src/main/jni/d3es-multithread-master/neo/renderer/draw_gles3_multiview.cpp
+@@ -2325,13 +2325,11 @@ int RB_GLSL_DrawShaderPasses(drawSurf_t** drawSurfs, int numDrawSurfs) {
+ 
+ 		//Lubos BEGIN
+ 		if (backEnd.viewDef->renderView.bloomFXPass) {
+-			idStr texture(drawSurfs[i]->material->ImageName());
+-            if (texture.CmpPrefix("_hudImage") == 0) {
+-                continue;
+-            }
+-            if (texture.CmpPrefix("_pdaImage") == 0) {
+-                continue;
+-            }
++			const char *texture = drawSurfs[i]->material->ImageName();
++			if (idStr::Cmpn(texture, "_hudImage", sizeof("_hudImage") - 1) == 0 ||
++				idStr::Cmpn(texture, "_pdaImage", sizeof("_pdaImage") - 1) == 0) {
++				continue;
++			}
+ 		}
+ 		//Lubos END
+ 
+diff --git a/app/src/main/jni/d3es-multithread-master/neo/renderer/tr_render.cpp b/app/src/main/jni/d3es-multithread-master/neo/renderer/tr_render.cpp
+index f1d4009..02b0226 100644
+--- a/app/src/main/jni/d3es-multithread-master/neo/renderer/tr_render.cpp
++++ b/app/src/main/jni/d3es-multithread-master/neo/renderer/tr_render.cpp
+@@ -64,10 +64,9 @@ void RB_DrawElementsWithCounters( const drawSurf_t *surf ) {
+ 		//Lubos BEGIN
+ 		bool glStateUpdated = false;
+ 		int bits = backEnd.glState.glStateBits;
+-		idStr texture(surf->material->GetName());
+ 
+ 		//custom blending for visual effects
+-		if(texture.Cmp("_scratch2") == 0) {
++		if (idStr::Cmp(surf->material->GetName(), "_scratch2") == 0) {
+ 			GL_State(GLS_SRCBLEND_SRC_ALPHA | GLS_DSTBLEND_ONE);
+ 			glStateUpdated = true;
+ 		}
+diff --git a/docs/STEAM_FRAME.md b/docs/STEAM_FRAME.md
+index f03a2d0..3aea7e1 100644
+--- a/docs/STEAM_FRAME.md
++++ b/docs/STEAM_FRAME.md
+@@ -14,10 +14,30 @@ python3 native/package.py build/frame /path/to/arm64/libopenxr_loader.so.1 dist/
+ 
+ I used the Khronos OpenXR 1.1.63 loader. Put the packaged directory on the Frame, add its executable `launch.py` to Steam, set the start directory to its containing folder and select the ARM64 Steam Linux Runtime (`SteamLinuxRuntime_4-arm64`). To load the opening map directly, use Steam launch options `+map game/mars_city1`. Clear the launch options to start normally.
+ 
++## Frame controls
++
++The native build uses the Frame interaction profile. I kept the existing trigger, grip, face button and stick actions and added the following shortcuts. Weapon selection uses the base game's inventory.
++
++| Control | In game |
++| --- | --- |
++| Left / right bumper | Previous / next weapon |
++| Left D-pad up / down | Flashlight / reload |
++| Left D-pad left / right | Pistol / shotgun |
++| Left View | Tap for the PDA, hold for one second to recenter the body. In a menu, press to go back. |
++| Right Menu | Open the pause menu |
++
+ ## Native headset check
+ 
+ On December 12, 2026 I launched the native executable through Steam. I checked the Mars City landing pad in both eye images. SteamVR accepted both 1728 × 1728 projection views and the engine spawned 1,969 entities from the Steam installation. I also launched the same shortcut with empty launch options and checked that the native process obtained OpenXR focus.
+ 
++## Resolution and frame rate
++
++I set the Doom3Frame shortcut to 2160 × 2160 per eye and 120 Hz in SteamVR. The engine uses the recommended swapchain size at startup. Physics and scripts run on their own 60 Hz clock. Adjust the per-game resolution and refresh rate in SteamVR before starting the game.
++
++I counted successful OpenXR stereo projection submissions against elapsed time on the Frame at the starting position of each map. Each sample lasted three seconds. The original 1728 × 1728 setting held 72 FPS after Mars City loaded. At 2160 × 2160, Mars City held 120 FPS after load. The later steady samples were about 60–65 FPS in Delta Labs Sector 1 and 73–82 FPS in Hell. These figures cover the map starts and exclude load time.
++
++SteamVR accepted 24 bindings on the Frame controller profile. I checked the six new gameplay actions for one impulse per press and checked the View tap, hold and menu behavior. For a tracking regression check, I interrupted view and controller tracking during map startup and sampled the player origin and the bounds of spawned entities for nonfinite values.
++
+ ## Lepton build
+ 
+ Doom3Frame runs Doom3Quest's ARM64 OpenXR and GLES renderer in Lepton. The APK has its own package ID, `com.drbeef.doom3quest.frame`.
+diff --git a/native/launch.py b/native/launch.py
+index db3ce07..d21cf1d 100755
+--- a/native/launch.py
++++ b/native/launch.py
+@@ -29,4 +29,3 @@ user.mkdir(parents=True, exist_ok=True)
+ os.environ.update(USER_FILES=str(user), DOOM3_FRAME_DATA=str(game),
+                   DOOM3_FRAME_SUPPORT=str(here / "vr-support"), SDL_VIDEODRIVER="x11")
+ os.execv(here / "Doom3Frame", [str(here / "Doom3Frame"), *sys.argv[1:]])
+-
+diff --git a/native/package.py b/native/package.py
+index e9309d8..3735ac9 100644
+--- a/native/package.py
++++ b/native/package.py
+@@ -31,4 +31,3 @@ with ZipFile(support / "pak399.pk4", "w", ZIP_DEFLATED) as archive:
+             archive.write(file, file.relative_to(src))
+ for file in (main / "assets").glob("quest?_default.cfg"):
+     shutil.copy2(file, support / file.name)
+-

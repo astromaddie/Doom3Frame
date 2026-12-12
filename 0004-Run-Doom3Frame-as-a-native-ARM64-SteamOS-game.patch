@@ -1,0 +1,1034 @@
+From bd79b8447165d4a817156f59c234f6a366de574c Mon Sep 17 00:00:00 2001
+From: Madison <astromaddie@gmail.com>
+Date: Sat, 12 Dec 2026 08:55:27 +0900
+Subject: [PATCH] Run Doom3Frame as a native ARM64 SteamOS game
+
+---
+ .gitattributes                                |   3 +
+ .../jni/Doom3Quest/Doom3Quest_SurfaceView.c   |  57 +++++
+ app/src/main/jni/Doom3Quest/VrBase.c          |  20 +-
+ app/src/main/jni/Doom3Quest/VrBase.h          |  17 +-
+ app/src/main/jni/Doom3Quest/VrCommon.h        |  12 ++
+ app/src/main/jni/Doom3Quest/VrFramebuffer.c   |  11 +-
+ app/src/main/jni/Doom3Quest/VrInput.c         |   1 +
+ app/src/main/jni/Doom3Quest/VrInputDefault.c  |   2 +
+ app/src/main/jni/Doom3Quest/VrRenderer.c      |   1 +
+ .../neo/framework/Common.cpp                  |   2 +-
+ .../d3es-multithread-master/neo/game/AF.cpp   |   2 +-
+ .../jni/d3es-multithread-master/neo/game/AF.h |   2 +-
+ .../d3es-multithread-master/neo/game/Vr.cpp   |   3 +
+ .../neo/game/Weapon.cpp                       |   1 +
+ .../d3es-multithread-master/neo/idlib/Lib.h   |   5 +
+ .../d3es-multithread-master/neo/sys/glimp.cpp |   2 +
+ .../neo/sys/linux/main.cpp                    |   6 +-
+ docs/STEAM_FRAME.md                           |  28 ++-
+ native/CMakeLists.txt                         |  41 ++++
+ native/LICENSE.OpenXR                         | 202 ++++++++++++++++++
+ native/config.h                               |   6 +
+ native/frame_glx.c                            |  51 +++++
+ native/launch.py                              |  32 +++
+ native/package.py                             |  34 +++
+ native/sources.mk                             |  13 ++
+ 25 files changed, 536 insertions(+), 18 deletions(-)
+ create mode 100644 native/CMakeLists.txt
+ create mode 100644 native/LICENSE.OpenXR
+ create mode 100644 native/config.h
+ create mode 100644 native/frame_glx.c
+ create mode 100755 native/launch.py
+ create mode 100644 native/package.py
+ create mode 100644 native/sources.mk
+
+diff --git a/.gitattributes b/.gitattributes
+index d4aaa68..2e036fc 100644
+--- a/.gitattributes
++++ b/.gitattributes
+@@ -1 +1,4 @@
+ /gradlew text eol=lf
++
++/native/*.py text eol=lf
++/native/sources.mk text eol=lf
+diff --git a/app/src/main/jni/Doom3Quest/Doom3Quest_SurfaceView.c b/app/src/main/jni/Doom3Quest/Doom3Quest_SurfaceView.c
+index 60b803d..f3bfd96 100644
+--- a/app/src/main/jni/Doom3Quest/Doom3Quest_SurfaceView.c
++++ b/app/src/main/jni/Doom3Quest/Doom3Quest_SurfaceView.c
+@@ -17,9 +17,11 @@ Copyright	:	Copyright 2015 Oculus VR, LLC. All Rights reserved.
+ #include <unistd.h>
+ #include <pthread.h>
+ #include <sys/prctl.h>					// for prctl( PR_SET_NAME )
++#ifndef DOOM3_NATIVE_FRAME
+ #include <android/log.h>
+ #include <android/native_window_jni.h>	// for native window JNI
+ #include <android/input.h>
++#endif
+ 
+ #include "VrInput.h"
+ 
+@@ -54,7 +56,9 @@ XrVector3f positionHmd[2];
+ 
+ char **argv;
+ int argc=0;
++#ifndef DOOM3_NATIVE_FRAME
+ bool shutdown;
++#endif
+ 
+ bool forceVirtualScreen = false;
+ bool inMenu = true;
+@@ -290,32 +294,44 @@ void jni_haptic_disable();
+ 
+ void Doom3Quest_HapticEvent(const char* event, int position, int flags, int intensity, float angle, float yHeight )
+ {
++#ifndef DOOM3_NATIVE_FRAME
+     jni_haptic_event(event, position, flags, intensity, angle, yHeight);
++#endif
+ }
+ 
+ void Doom3Quest_HapticUpdateEvent(const char* event, int intensity, float angle )
+ {
++#ifndef DOOM3_NATIVE_FRAME
+     jni_haptic_updateevent(event, intensity, angle);
++#endif
+ }
+ 
+ void Doom3Quest_HapticEndFrame()
+ {
++#ifndef DOOM3_NATIVE_FRAME
+ 	jni_haptic_endframe();
++#endif
+ }
+ 
+ void Doom3Quest_HapticStopEvent(const char* event)
+ {
++#ifndef DOOM3_NATIVE_FRAME
+ 	jni_haptic_stopevent(event);
++#endif
+ }
+ 
+ void Doom3Quest_HapticEnable()
+ {
++#ifndef DOOM3_NATIVE_FRAME
+     jni_haptic_enable();
++#endif
+ }
+ 
+ void Doom3Quest_HapticDisable()
+ {
++#ifndef DOOM3_NATIVE_FRAME
+     jni_haptic_disable();
++#endif
+ }
+ 
+ void VR_Doom3Main(int argc, char** argv);
+@@ -362,9 +378,11 @@ void VR_GetJoystick( float *x, float *y ) {
+ //Lubos END
+ 
+ static ovrEgl Egl;
++#ifndef DOOM3_NATIVE_FRAME
+ static ANativeWindow *NativeWindow;
+ static JavaVM *jVM;
+ static bool destroyed = false;
++#endif
+ 
+ time_t seconds;
+ int lastRefresh = 0;
+@@ -389,6 +407,14 @@ int Doom3Quest_GetRefresh()
+ 
+ void Doom3Quest_GetScreenRes(int *width, int *height)
+ {
++#ifdef DOOM3_NATIVE_FRAME
++	const ovrFramebuffer *fb = &VR_GetEngine()->appState.Renderer.FrameBuffer;
++	if (fb->ColorSwapChain.Width > 0 && fb->ColorSwapChain.Height > 0) {
++		*width = fb->ColorSwapChain.Width;
++		*height = fb->ColorSwapChain.Height;
++		return;
++	}
++#endif
+ 	VR_GetResolution(VR_GetEngine(), width, height);
+ }
+ 
+@@ -426,6 +452,7 @@ void shutdownVR() {
+ void jni_shutdown();
+ 
+ /* Called before SDL_main() to initialize JNI bindings in SDL library */
++#ifndef DOOM3_NATIVE_FRAME
+ extern void SDL_Android_Init(JNIEnv* env, jclass cls);
+ 
+ //Calld on the main thread before the rendering thread is started
+@@ -440,6 +467,8 @@ void ActivateContext()
+     eglMakeCurrent( Egl.Display, Egl.TinySurface, Egl.TinySurface, Egl.Context );
+ }
+ 
++#endif
++
+ void * AppThreadFunction(void * parm) {
+ 	//Initialise all our variables
+ 	vr.snapTurn = 0.0f;
+@@ -450,13 +479,21 @@ void * AppThreadFunction(void * parm) {
+ 
+     pVRClientInfo = &vr;
+ 
++#ifndef DOOM3_NATIVE_FRAME
+ 	// Note that AttachCurrentThread will reset the thread name.
+ 	prctl(PR_SET_NAME, (long) "OVR::Main", 0, 0, 0);
++#endif
+ 
++#ifdef DOOM3_NATIVE_FRAME
++	extern void Frame_CreateContext(void);
++	extern void ActivateContext(void);
++	Frame_CreateContext();
++#else
+ 	shutdown = false;
+ 
+ 	ovrEgl_Clear( &Egl );
+ 	ovrEgl_CreateContext(&Egl, NULL);
++#endif
+ 
+ #ifdef DOOM3_STEAM_FRAME
+     const char* userFiles = getenv("USER_FILES");
+@@ -485,7 +522,12 @@ void * AppThreadFunction(void * parm) {
+ 	shutdownVR();
+ 
+ 	//Ask Java to shut down
++#ifdef DOOM3_NATIVE_FRAME
++    extern void Frame_DestroyContext(void);
++    Frame_DestroyContext();
++#else
+     jni_shutdown();
++#endif
+ 
+ 	return NULL;
+ }
+@@ -551,6 +593,19 @@ Activity lifecycle
+ ================================================================================
+ */
+ 
++#ifdef DOOM3_NATIVE_FRAME
++int main(int count, char **args) {
++    argc = count;
++    argv = args;
++    VR_SetPlatformFLag(VR_PLATFORM_CONTROLLER_QUEST, true);
++    VR_SetPlatformFLag(VR_PLATFORM_TRACKING_FLOOR, true);
++    VR_SetConfigFloat(VR_CONFIG_VIEWPORT_SUPERSAMPLING, 1);
++    VR_SetConfig(VR_CONFIG_VIEWPORT_MSAA, 1);
++    VR_Init(NULL, "Doom3Frame", 1);
++    AppThreadFunction(NULL);
++    return 0;
++}
++#else
+ jmethodID android_shutdown;
+ jmethodID android_haptic_event;
+ jmethodID android_haptic_updateevent;
+@@ -806,3 +861,5 @@ JNIEXPORT void JNICALL Java_com_drbeef_doom3quest_GLES3JNILib_onSurfaceChanged(
+ 	}
+ 	NativeWindow = newNativeWindow;
+ }
++
++#endif
+diff --git a/app/src/main/jni/Doom3Quest/VrBase.c b/app/src/main/jni/Doom3Quest/VrBase.c
+index 0b2bde1..0693ece 100644
+--- a/app/src/main/jni/Doom3Quest/VrBase.c
++++ b/app/src/main/jni/Doom3Quest/VrBase.c
+@@ -40,12 +40,19 @@ static int VR_FrameExtensions(const char** extensions) {
+ 	if (!available) return 0;
+ 	for (uint32_t i = 0; i < count; ++i) available[i].type = XR_TYPE_EXTENSION_PROPERTIES;
+ 	int enabled = 0;
++#ifdef DOOM3_NATIVE_FRAME
++	const char *graphicsExtension = XR_KHR_OPENGL_ENABLE_EXTENSION_NAME;
++#else
++	const char *graphicsExtension = XR_KHR_OPENGL_ES_ENABLE_EXTENSION_NAME;
++#endif
+ 	if (XR_SUCCEEDED(xrEnumerateInstanceExtensionProperties(NULL, count, &count, available)) &&
+-		VR_FrameHasExtension(available, count, XR_KHR_OPENGL_ES_ENABLE_EXTENSION_NAME)) {
+-		extensions[enabled++] = XR_KHR_OPENGL_ES_ENABLE_EXTENSION_NAME;
++		VR_FrameHasExtension(available, count, graphicsExtension)) {
++		extensions[enabled++] = graphicsExtension;
++#ifndef DOOM3_NATIVE_FRAME
+ 		bool androidContext = VR_FrameHasExtension(available, count, XR_KHR_ANDROID_CREATE_INSTANCE_EXTENSION_NAME);
+ 		VR_SetPlatformFLag(VR_PLATFORM_EXTENSION_INSTANCE, androidContext);
+ 		if (androidContext) extensions[enabled++] = XR_KHR_ANDROID_CREATE_INSTANCE_EXTENSION_NAME;
++		#endif
+ 		frameCylinderEnabled = VR_FrameHasExtension(available, count, XR_KHR_COMPOSITION_LAYER_CYLINDER_EXTENSION_NAME);
+ 		if (frameCylinderEnabled) extensions[enabled++] = XR_KHR_COMPOSITION_LAYER_CYLINDER_EXTENSION_NAME;
+ 		frameControllerEnabled = VR_FrameHasExtension(available, count, frameControllerExtension);
+@@ -223,6 +230,12 @@ void VR_Init( void* system, const char* name, int version ) {
+ 	strncpy(vr_system_name, systemProperties.systemName, sizeof(vr_system_name) - 1);
+ 
+ 	// Get the graphics requirements.
++#ifdef DOOM3_NATIVE_FRAME
++    PFN_xrGetOpenGLGraphicsRequirementsKHR requirements = NULL;
++    XrGraphicsRequirementsOpenGLKHR graphics = { XR_TYPE_GRAPHICS_REQUIREMENTS_OPENGL_KHR };
++    if (XR_FAILED(xrGetInstanceProcAddr(vr_engine.appState.Instance, "xrGetOpenGLGraphicsRequirementsKHR", (PFN_xrVoidFunction*)&requirements)) ||
++        XR_FAILED(requirements(vr_engine.appState.Instance, systemId, &graphics))) exit(1);
++#endif
+ #ifdef ANDROID
+ 	PFN_xrGetOpenGLESGraphicsRequirementsKHR pfnGetOpenGLESGraphicsRequirementsKHR = NULL;
+ 	OXR(xrGetInstanceProcAddr(
+@@ -267,6 +280,9 @@ void VR_EnterVR( engine_t* engine, ovrEgl egl ) {
+ 	graphicsBindingGL.config = egl.Config;
+ 	graphicsBindingGL.context = egl.Context;
+ 	sessionCreateInfo.next = &graphicsBindingGL;
++#endif
++	#ifdef DOOM3_NATIVE_FRAME
++	sessionCreateInfo.next = Frame_GraphicsBinding();
+ #endif
+ 	sessionCreateInfo.type = XR_TYPE_SESSION_CREATE_INFO;
+ 	sessionCreateInfo.createFlags = 0;
+diff --git a/app/src/main/jni/Doom3Quest/VrBase.h b/app/src/main/jni/Doom3Quest/VrBase.h
+index 0e7f027..0926316 100644
+--- a/app/src/main/jni/Doom3Quest/VrBase.h
++++ b/app/src/main/jni/Doom3Quest/VrBase.h
+@@ -5,7 +5,7 @@
+ #define ALOGE(...) __android_log_print(ANDROID_LOG_ERROR, "OpenXR", __VA_ARGS__);
+ #define ALOGV(...) __android_log_print(ANDROID_LOG_VERBOSE, "OpenXR", __VA_ARGS__);
+ #else
+-#include <cstdio>
++#include <stdio.h>
+ #define ALOGE(...) printf(__VA_ARGS__)
+ #define ALOGV(...) printf(__VA_ARGS__)
+ #endif
+@@ -18,10 +18,21 @@
+ #define XR_USE_GRAPHICS_API_OPENGL_ES 1
+ #endif
+ 
++#ifdef DOOM3_NATIVE_FRAME
++#include <EGL/egl.h>
++#define XR_USE_GRAPHICS_API_OPENGL 1
++const void *Frame_GraphicsBinding(void);
++#endif
+ #include "openxr.h"
+ #include "openxr_platform.h"
+ #include <stdbool.h>
+-#include <jni.h>
++#ifdef DOOM3_NATIVE_FRAME
++typedef XrSwapchainImageOpenGLKHR FrameSwapchainImage;
++#define FRAME_IMAGE_TYPE XR_TYPE_SWAPCHAIN_IMAGE_OPENGL_KHR
++#else
++typedef XrSwapchainImageOpenGLESKHR FrameSwapchainImage;
++#define FRAME_IMAGE_TYPE XR_TYPE_SWAPCHAIN_IMAGE_OPENGL_ES_KHR
++#endif
+ 
+ #if defined(_DEBUG) && (defined(XR_USE_GRAPHICS_API_OPENGL) || defined(XR_USE_GRAPHICS_API_OPENGL_ES))
+ 
+@@ -89,7 +100,7 @@ typedef struct {
+ 	uint32_t TextureSwapChainLength;
+ 	uint32_t TextureSwapChainIndex;
+ 	ovrSwapChain ColorSwapChain;
+-	XrSwapchainImageOpenGLESKHR* ColorSwapChainImage;
++	FrameSwapchainImage* ColorSwapChainImage;
+ 	unsigned int* DepthBuffers;
+ 	unsigned int* FrameBuffers;
+ } ovrFramebuffer;
+diff --git a/app/src/main/jni/Doom3Quest/VrCommon.h b/app/src/main/jni/Doom3Quest/VrCommon.h
+index 1022233..f5fe3d3 100644
+--- a/app/src/main/jni/Doom3Quest/VrCommon.h
++++ b/app/src/main/jni/Doom3Quest/VrCommon.h
+@@ -1,7 +1,11 @@
+ #if !defined(vrcommon_h)
+ #define vrcommon_h
+ 
++#ifdef DOOM3_NATIVE_FRAME
++#include <stdio.h>
++#else
+ #include <android/log.h>
++#endif
+ 
+ #include "mathlib.h"
+ #include "VrClientInfo.h"
+@@ -17,6 +21,12 @@
+ extern "C" {
+ #endif
+ 
++#if defined(DOOM3_NATIVE_FRAME)
++#ifndef ALOGE
++#define ALOGE(...) fprintf(stderr, __VA_ARGS__)
++#define ALOGV(...) fprintf(stderr, __VA_ARGS__)
++#endif
++#else
+ #define ALOGE(...) __android_log_print( ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__ )
+ 
+ #if DEBUG
+@@ -25,6 +35,8 @@ extern "C" {
+ #define ALOGV(...) __android_log_print( ANDROID_LOG_VERBOSE, LOG_TAG, __VA_ARGS__ )
+ #endif
+ 
++#endif
++
+ void HandleInput_Default(int controlscheme, int switchsticks);
+ 
+ bool isMultiplayer();
+diff --git a/app/src/main/jni/Doom3Quest/VrFramebuffer.c b/app/src/main/jni/Doom3Quest/VrFramebuffer.c
+index 22216f7..60864bf 100644
+--- a/app/src/main/jni/Doom3Quest/VrFramebuffer.c
++++ b/app/src/main/jni/Doom3Quest/VrFramebuffer.c
+@@ -1,3 +1,5 @@
++#include "VrMath.h"
++#include <string.h>
+ #include "VrFramebuffer.h"
+ #include "SDL_opengl.h"
+ 
+@@ -58,6 +60,7 @@ ovrEgl
+ */
+ 
+ 
++#ifndef DOOM3_NATIVE_FRAME
+ void ovrEgl_Clear( ovrEgl * egl )
+ {
+ 	egl->MajorVersion = 0;
+@@ -185,6 +188,8 @@ ovrFramebuffer
+ */
+ 
+ 
++#endif
++
+ void ovrFramebuffer_Clear(ovrFramebuffer* frameBuffer) {
+ 	frameBuffer->Width = 0;
+ 	frameBuffer->Height = 0;
+@@ -271,12 +276,12 @@ bool ovrFramebuffer_Create(
+ 			frameBuffer->ColorSwapChain.Handle, 0, &frameBuffer->TextureSwapChainLength, NULL));
+ 
+ 	// Allocate the swapchain images array.
+-	frameBuffer->ColorSwapChainImage = (XrSwapchainImageOpenGLESKHR*)malloc(
+-			frameBuffer->TextureSwapChainLength * sizeof(XrSwapchainImageOpenGLESKHR));
++	frameBuffer->ColorSwapChainImage = (FrameSwapchainImage*)malloc(
++			frameBuffer->TextureSwapChainLength * sizeof(FrameSwapchainImage));
+ 
+ 	// Populate the swapchain image array.
+ 	for (uint32_t i = 0; i < frameBuffer->TextureSwapChainLength; i++) {
+-		frameBuffer->ColorSwapChainImage[i].type = XR_TYPE_SWAPCHAIN_IMAGE_OPENGL_ES_KHR;
++		frameBuffer->ColorSwapChainImage[i].type = FRAME_IMAGE_TYPE;
+ 		frameBuffer->ColorSwapChainImage[i].next = NULL;
+ 	}
+ 	OXR(xrEnumerateSwapchainImages(
+diff --git a/app/src/main/jni/Doom3Quest/VrInput.c b/app/src/main/jni/Doom3Quest/VrInput.c
+index f0dff77..6f5db11 100644
+--- a/app/src/main/jni/Doom3Quest/VrInput.c
++++ b/app/src/main/jni/Doom3Quest/VrInput.c
+@@ -1,3 +1,4 @@
++#include <string.h>
+ #include "VrInput.h"
+ #include "VrRenderer.h"
+ 
+diff --git a/app/src/main/jni/Doom3Quest/VrInputDefault.c b/app/src/main/jni/Doom3Quest/VrInputDefault.c
+index 8e39b98..bb70af1 100644
+--- a/app/src/main/jni/Doom3Quest/VrInputDefault.c
++++ b/app/src/main/jni/Doom3Quest/VrInputDefault.c
+@@ -7,7 +7,9 @@ Authors		:	Simon Brown, Lubos Vonasek
+ 
+ *************************************************************************************/
+ 
++#ifndef DOOM3_NATIVE_FRAME
+ #include <android/keycodes.h>
++#endif
+ #include <sys/time.h>
+ 
+ #include "VrInput.h"
+diff --git a/app/src/main/jni/Doom3Quest/VrRenderer.c b/app/src/main/jni/Doom3Quest/VrRenderer.c
+index dbb70d5..4ba2fb5 100644
+--- a/app/src/main/jni/Doom3Quest/VrRenderer.c
++++ b/app/src/main/jni/Doom3Quest/VrRenderer.c
+@@ -1,3 +1,4 @@
++#include <stdlib.h>
+ #include "VrBase.h"
+ #include "VrInput.h"
+ #include "VrRenderer.h"
+diff --git a/app/src/main/jni/d3es-multithread-master/neo/framework/Common.cpp b/app/src/main/jni/d3es-multithread-master/neo/framework/Common.cpp
+index 4cc2954..9365445 100644
+--- a/app/src/main/jni/d3es-multithread-master/neo/framework/Common.cpp
++++ b/app/src/main/jni/d3es-multithread-master/neo/framework/Common.cpp
+@@ -2177,7 +2177,7 @@ void idCommonLocal::InitCommands( void ) {
+ 	cmdSystem->AddCommand( "writeConfig", Com_WriteConfig_f, CMD_FL_SYSTEM, "writes a config file" );
+ 	cmdSystem->AddCommand( "reloadEngine", Com_ReloadEngine_f, CMD_FL_SYSTEM, "reloads the engine down to including the file system" );
+ 
+-#if	!defined( ID_DEDICATED ) && !defined( __ANDROID__ )
++#if	!defined( ID_DEDICATED ) && !defined( __ANDROID__ ) && !defined(DOOM3_NATIVE_FRAME)
+ 	// compilers
+ 	cmdSystem->AddCommand( "dmap", Dmap_f, CMD_FL_TOOL, "compiles a map", idCmdSystem::ArgCompletion_MapName );
+ 	cmdSystem->AddCommand( "renderbump", RenderBump_f, CMD_FL_TOOL, "renders a bump map", idCmdSystem::ArgCompletion_ModelName );
+diff --git a/app/src/main/jni/d3es-multithread-master/neo/game/AF.cpp b/app/src/main/jni/d3es-multithread-master/neo/game/AF.cpp
+index e527b14..ef79bf7 100644
+--- a/app/src/main/jni/d3es-multithread-master/neo/game/AF.cpp
++++ b/app/src/main/jni/d3es-multithread-master/neo/game/AF.cpp
+@@ -334,7 +334,7 @@ void idAF::ChangePose( idEntity *ent, int time ) {
+ idAF::EntitiesTouchingAF
+ ================
+ */
+-int idAF::EntitiesTouchingAF( afTouch_t touchList[ MAX_GENTITIES ] ) const {
++int idAF::EntitiesTouchingAF( afTouch_t *touchList ) const {
+ 	int i, j, numClipModels;
+ 	idAFBody *body;
+ 	idClipModel *cm;
+diff --git a/app/src/main/jni/d3es-multithread-master/neo/game/AF.h b/app/src/main/jni/d3es-multithread-master/neo/game/AF.h
+index 79e3751..92b1c1a 100644
+--- a/app/src/main/jni/d3es-multithread-master/neo/game/AF.h
++++ b/app/src/main/jni/d3es-multithread-master/neo/game/AF.h
+@@ -73,7 +73,7 @@ public:
+ 	const char *			GetName( void ) const { return name.c_str(); }
+ 	void					SetupPose( idEntity *ent, int time );
+ 	void					ChangePose( idEntity *ent, int time );
+-	int						EntitiesTouchingAF( afTouch_t touchList[ MAX_GENTITIES ] ) const;
++	int						EntitiesTouchingAF( afTouch_t *touchList ) const;
+ 	void					Start( void );
+ 	void					StartFromCurrentPose( int inheritVelocityTime );
+ 	void					Stop( void );
+diff --git a/app/src/main/jni/d3es-multithread-master/neo/game/Vr.cpp b/app/src/main/jni/d3es-multithread-master/neo/game/Vr.cpp
+index d967232..aa3cf8f 100644
+--- a/app/src/main/jni/d3es-multithread-master/neo/game/Vr.cpp
++++ b/app/src/main/jni/d3es-multithread-master/neo/game/Vr.cpp
+@@ -1,5 +1,8 @@
+ //#pragma hdrstop
+ 
++#ifdef DOOM3_NATIVE_FRAME
++#include <sys/time.h>
++#endif
+ //#include"precompiled.h"
+ 
+ #include "../sys/platform.h"
+diff --git a/app/src/main/jni/d3es-multithread-master/neo/game/Weapon.cpp b/app/src/main/jni/d3es-multithread-master/neo/game/Weapon.cpp
+index 8e3dfe8..594dbd0 100644
+--- a/app/src/main/jni/d3es-multithread-master/neo/game/Weapon.cpp
++++ b/app/src/main/jni/d3es-multithread-master/neo/game/Weapon.cpp
+@@ -26,6 +26,7 @@ If you have questions concerning this license or the applicable additional terms
+ ===========================================================================
+ */
+ 
++#include <utility>
+ #include <idlib/containers/Sort.h>
+ #include "sys/platform.h"
+ #include "framework/DeclEntityDef.h"
+diff --git a/app/src/main/jni/d3es-multithread-master/neo/idlib/Lib.h b/app/src/main/jni/d3es-multithread-master/neo/idlib/Lib.h
+index 957e127..06277ce 100644
+--- a/app/src/main/jni/d3es-multithread-master/neo/idlib/Lib.h
++++ b/app/src/main/jni/d3es-multithread-master/neo/idlib/Lib.h
+@@ -29,8 +29,13 @@ If you have questions concerning this license or the applicable additional terms
+ #ifndef __LIB_H__
+ #define __LIB_H__
+ 
++#ifdef DOOM3_NATIVE_FRAME
++#include <stdio.h>
++#define LOGI(...) fprintf(stderr, __VA_ARGS__)
++#else
+ #include <android/log.h>
+ #define LOGI(...) ((void)__android_log_print(ANDROID_LOG_INFO,"JNI", __VA_ARGS__))
++#endif
+ 
+ /*
+ ===============================================================================
+diff --git a/app/src/main/jni/d3es-multithread-master/neo/sys/glimp.cpp b/app/src/main/jni/d3es-multithread-master/neo/sys/glimp.cpp
+index 9e9ad0f..0712268 100644
+--- a/app/src/main/jni/d3es-multithread-master/neo/sys/glimp.cpp
++++ b/app/src/main/jni/d3es-multithread-master/neo/sys/glimp.cpp
+@@ -210,6 +210,8 @@ GLExtension_t GLimp_ExtensionPointer(const char *name) {
+ 	GLExtension_t ret =  (GLExtension_t)dlsym(glesLib, name);
+ 	//common->Printf("GLimp_ExtensionPointer %s  %p\n",name,ret);
+ 	return ret;
++#elif defined(DOOM3_NATIVE_FRAME)
++	return (GLExtension_t)SDL_GL_GetProcAddress(name);
+ #endif
+ }
+ 
+diff --git a/app/src/main/jni/d3es-multithread-master/neo/sys/linux/main.cpp b/app/src/main/jni/d3es-multithread-master/neo/sys/linux/main.cpp
+index 5874112..e72c335 100644
+--- a/app/src/main/jni/d3es-multithread-master/neo/sys/linux/main.cpp
++++ b/app/src/main/jni/d3es-multithread-master/neo/sys/linux/main.cpp
+@@ -92,7 +92,7 @@ bool Sys_GetPath(sysPath_t type, idStr &path) {
+ 		return false;
+ 
+ 	case PATH_CONFIG:
+-#ifdef __ANDROID__
++#if defined(__ANDROID__) || defined(DOOM3_NATIVE_FRAME)
+ 		s = getenv("USER_FILES");
+ 		idStr::snPrintf(buf, sizeof(buf), "%s/config", s);
+ #else
+@@ -106,7 +106,7 @@ bool Sys_GetPath(sysPath_t type, idStr &path) {
+ 		return true;
+ 
+ 	case PATH_SAVE:
+-#ifdef __ANDROID__
++#if defined(__ANDROID__) || defined(DOOM3_NATIVE_FRAME)
+ 		s = getenv("USER_FILES");
+ 		idStr::snPrintf(buf, sizeof(buf), "%s/saves_v1.3", s);
+ #else
+@@ -293,7 +293,7 @@ main
+ ===============
+ */
+ 
+-#ifdef __ANDROID__
++#if defined(__ANDROID__) || defined(DOOM3_NATIVE_FRAME)
+ 
+ bool running = true;
+ int main_android(int argc, char **argv) {
+diff --git a/docs/STEAM_FRAME.md b/docs/STEAM_FRAME.md
+index 22f8f91..f03a2d0 100644
+--- a/docs/STEAM_FRAME.md
++++ b/docs/STEAM_FRAME.md
+@@ -1,8 +1,28 @@
+ # Doom3Frame
+ 
++Open Doom3Frame in Steam on the Frame. The Linux ARM64 build runs the engine and game module locally. SteamVR supplies head tracking, controller input and the OpenXR compositor. Install the original Doom 3 (Steam app 9050) in any Steam library on the headset. The launcher reads the nine base game archives there. Native settings and saves go under `~/.local/share/Doom3Frame`, or `$XDG_DATA_HOME/Doom3Frame` when set.
++
++## Native build
++
++In an ARM64 Linux build environment, install CMake, Ninja, GNU Make, GCC, Python 3 and the development packages for SDL2, OpenGL/GLX, EGL/GLES, X11, OpenXR, OpenAL, Ogg, Vorbis and zlib. The engine uses the source lists from the Quest build. I cross-built the headset binaries with GCC's aarch64-linux-gnu toolchain and Frame headers and libraries.
++
++```sh
++cmake -S native -B build/frame -G Ninja -DCMAKE_BUILD_TYPE=Release
++cmake --build build/frame
++python3 native/package.py build/frame /path/to/arm64/libopenxr_loader.so.1 dist/Doom3Frame
++```
++
++I used the Khronos OpenXR 1.1.63 loader. Put the packaged directory on the Frame, add its executable `launch.py` to Steam, set the start directory to its containing folder and select the ARM64 Steam Linux Runtime (`SteamLinuxRuntime_4-arm64`). To load the opening map directly, use Steam launch options `+map game/mars_city1`. Clear the launch options to start normally.
++
++## Native headset check
++
++On December 12, 2026 I launched the native executable through Steam. I checked the Mars City landing pad in both eye images. SteamVR accepted both 1728 × 1728 projection views and the engine spawned 1,969 entities from the Steam installation. I also launched the same shortcut with empty launch options and checked that the native process obtained OpenXR focus.
++
++## Lepton build
++
+ Doom3Frame runs Doom3Quest's ARM64 OpenXR and GLES renderer in Lepton. The APK has its own package ID, `com.drbeef.doom3quest.frame`.
+ 
+-## Build
++### Building the APK
+ 
+ Use a Linux x86-64 shell or WSL with JDK 17, Android SDK platform 32, Build Tools 34.0.0, and NDK 23.1.7779620. Set `JAVA_HOME` and `ANDROID_HOME` to those installations.
+ 
+@@ -14,17 +34,17 @@ The Frame build downloads the Khronos OpenXR 1.1.63 loader from Maven Central an
+ 
+ Add the APK to the Frame's Steam library with the Lepton compatibility tool and name the shortcut Doom3Frame. Start it through Steam for OpenXR input. The build uses the runtime's recommended eye size with one sample per pixel and follows the refresh rate Steam selects for the shortcut.
+ 
+-## Game files
++### APK game files
+ 
+ Install the original Doom 3 in a Steam library on the Frame. The APK looks in the mounted Steam library and checks other libraries listed in `libraryfolders.vdf`. It reads the original `base/pak000.pk4` through `base/pak008.pk4` in place. The Doom 3 BFG Edition uses different game archives.
+ 
+ You can also put your own original archives in `~/Documents/Doom3Quest/base` on the Frame. Config, saves and Doom3Quest's VR support packages live under `~/Documents/Doom3Quest`.
+ 
+-## Build checks
++### APK build checks
+ 
+ I checked the Frame APK for its Android 11 minimum, ARM64 libraries, pinned OpenXR loader and VR support archives. The Steam lookup found a complete original install in a second library, handled mixed-case names and skipped both incomplete installs and BFG. I checked all 17 suggested paths against the established Frame controller profile.
+ 
+-## Steam Frame Check
++### APK headset check
+ 
+ On 2026-12-12 I launched the `de6d5fe` APK from a regular Steam shortcut using Lepton. It opened all nine original Doom 3 paks from the Steam install in place. SteamVR created a swapchain, focused the OpenXR session and accepted the Frame controller bindings.
+ 
+diff --git a/native/CMakeLists.txt b/native/CMakeLists.txt
+new file mode 100644
+index 0000000..829c14b
+--- /dev/null
++++ b/native/CMakeLists.txt
+@@ -0,0 +1,41 @@
++cmake_minimum_required(VERSION 3.16)
++project(Doom3Frame LANGUAGES C CXX)
++set(jni "${CMAKE_CURRENT_SOURCE_DIR}/../app/src/main/jni")
++set(neo "${jni}/d3es-multithread-master/neo")
++find_program(GNU_MAKE NAMES gmake make REQUIRED)
++function(frame_sources name)
++    execute_process(COMMAND "${GNU_MAKE}" -s -f "${CMAKE_CURRENT_SOURCE_DIR}/sources.mk" ${name}
++                    WORKING_DIRECTORY "${neo}" OUTPUT_VARIABLE sources
++                    OUTPUT_STRIP_TRAILING_WHITESPACE RESULT_VARIABLE status)
++    if(NOT status EQUAL 0)
++        message(FATAL_ERROR "Could not read ${name} source list")
++    endif()
++    separate_arguments(sources UNIX_COMMAND "${sources}")
++    list(TRANSFORM sources PREPEND "${neo}/")
++    set(${name} "${sources}" PARENT_SCOPE)
++endfunction()
++frame_sources(engine)
++frame_sources(game)
++frame_sources(jpeg)
++add_library(frame_jpeg STATIC ${jpeg})
++set_source_files_properties(${neo}/renderer/Image_files.cpp PROPERTIES INCLUDE_DIRECTORIES "${jni}/SupportLibs/jpeg8d")
++add_executable(Doom3Frame ${engine} frame_glx.c)
++add_library(d3es_game SHARED ${game})
++set_target_properties(d3es_game PROPERTIES OUTPUT_NAME base PREFIX "")
++target_compile_definitions(Doom3Frame PRIVATE _GNU_SOURCE)
++if(NOT CMAKE_CROSSCOMPILING)
++    find_package(SDL2 REQUIRED)
++    target_link_libraries(Doom3Frame PRIVATE SDL2::SDL2)
++    target_link_libraries(d3es_game PRIVATE SDL2::SDL2)
++endif()
++foreach(target Doom3Frame d3es_game)
++    set_property(TARGET ${target} PROPERTY CXX_STANDARD 11)
++    target_include_directories(${target} PRIVATE . ${jni} ${jni}/OpenXR ${neo} ${neo}/mobile ${neo}/game)
++    target_compile_definitions(${target} PRIVATE DOOM3_NATIVE_FRAME DOOM3_STEAM_FRAME __DOOM_DLL__ USE_GLES2 D3ES IOAPI_NO_64 ENGINE_NAME="Doom3Frame")
++    target_compile_options(${target} PRIVATE -fsigned-char -fno-strict-aliasing)
++endforeach()
++target_compile_definitions(d3es_game PRIVATE GAME_DLL)
++target_link_libraries(Doom3Frame PRIVATE openxr_loader SDL2 GL GLX X11 EGL openal vorbisfile vorbis ogg frame_jpeg z m pthread dl)
++set_target_properties(Doom3Frame PROPERTIES ENABLE_EXPORTS ON BUILD_WITH_INSTALL_RPATH ON INSTALL_RPATH "$ORIGIN/lib")
++
++target_link_options(d3es_game PRIVATE -Wl,-Bsymbolic)
+diff --git a/native/LICENSE.OpenXR b/native/LICENSE.OpenXR
+new file mode 100644
+index 0000000..d645695
+--- /dev/null
++++ b/native/LICENSE.OpenXR
+@@ -0,0 +1,202 @@
++
++                                 Apache License
++                           Version 2.0, January 2004
++                        http://www.apache.org/licenses/
++
++   TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
++
++   1. Definitions.
++
++      "License" shall mean the terms and conditions for use, reproduction,
++      and distribution as defined by Sections 1 through 9 of this document.
++
++      "Licensor" shall mean the copyright owner or entity authorized by
++      the copyright owner that is granting the License.
++
++      "Legal Entity" shall mean the union of the acting entity and all
++      other entities that control, are controlled by, or are under common
++      control with that entity. For the purposes of this definition,
++      "control" means (i) the power, direct or indirect, to cause the
++      direction or management of such entity, whether by contract or
++      otherwise, or (ii) ownership of fifty percent (50%) or more of the
++      outstanding shares, or (iii) beneficial ownership of such entity.
++
++      "You" (or "Your") shall mean an individual or Legal Entity
++      exercising permissions granted by this License.
++
++      "Source" form shall mean the preferred form for making modifications,
++      including but not limited to software source code, documentation
++      source, and configuration files.
++
++      "Object" form shall mean any form resulting from mechanical
++      transformation or translation of a Source form, including but
++      not limited to compiled object code, generated documentation,
++      and conversions to other media types.
++
++      "Work" shall mean the work of authorship, whether in Source or
++      Object form, made available under the License, as indicated by a
++      copyright notice that is included in or attached to the work
++      (an example is provided in the Appendix below).
++
++      "Derivative Works" shall mean any work, whether in Source or Object
++      form, that is based on (or derived from) the Work and for which the
++      editorial revisions, annotations, elaborations, or other modifications
++      represent, as a whole, an original work of authorship. For the purposes
++      of this License, Derivative Works shall not include works that remain
++      separable from, or merely link (or bind by name) to the interfaces of,
++      the Work and Derivative Works thereof.
++
++      "Contribution" shall mean any work of authorship, including
++      the original version of the Work and any modifications or additions
++      to that Work or Derivative Works thereof, that is intentionally
++      submitted to Licensor for inclusion in the Work by the copyright owner
++      or by an individual or Legal Entity authorized to submit on behalf of
++      the copyright owner. For the purposes of this definition, "submitted"
++      means any form of electronic, verbal, or written communication sent
++      to the Licensor or its representatives, including but not limited to
++      communication on electronic mailing lists, source code control systems,
++      and issue tracking systems that are managed by, or on behalf of, the
++      Licensor for the purpose of discussing and improving the Work, but
++      excluding communication that is conspicuously marked or otherwise
++      designated in writing by the copyright owner as "Not a Contribution."
++
++      "Contributor" shall mean Licensor and any individual or Legal Entity
++      on behalf of whom a Contribution has been received by Licensor and
++      subsequently incorporated within the Work.
++
++   2. Grant of Copyright License. Subject to the terms and conditions of
++      this License, each Contributor hereby grants to You a perpetual,
++      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
++      copyright license to reproduce, prepare Derivative Works of,
++      publicly display, publicly perform, sublicense, and distribute the
++      Work and such Derivative Works in Source or Object form.
++
++   3. Grant of Patent License. Subject to the terms and conditions of
++      this License, each Contributor hereby grants to You a perpetual,
++      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
++      (except as stated in this section) patent license to make, have made,
++      use, offer to sell, sell, import, and otherwise transfer the Work,
++      where such license applies only to those patent claims licensable
++      by such Contributor that are necessarily infringed by their
++      Contribution(s) alone or by combination of their Contribution(s)
++      with the Work to which such Contribution(s) was submitted. If You
++      institute patent litigation against any entity (including a
++      cross-claim or counterclaim in a lawsuit) alleging that the Work
++      or a Contribution incorporated within the Work constitutes direct
++      or contributory patent infringement, then any patent licenses
++      granted to You under this License for that Work shall terminate
++      as of the date such litigation is filed.
++
++   4. Redistribution. You may reproduce and distribute copies of the
++      Work or Derivative Works thereof in any medium, with or without
++      modifications, and in Source or Object form, provided that You
++      meet the following conditions:
++
++      (a) You must give any other recipients of the Work or
++          Derivative Works a copy of this License; and
++
++      (b) You must cause any modified files to carry prominent notices
++          stating that You changed the files; and
++
++      (c) You must retain, in the Source form of any Derivative Works
++          that You distribute, all copyright, patent, trademark, and
++          attribution notices from the Source form of the Work,
++          excluding those notices that do not pertain to any part of
++          the Derivative Works; and
++
++      (d) If the Work includes a "NOTICE" text file as part of its
++          distribution, then any Derivative Works that You distribute must
++          include a readable copy of the attribution notices contained
++          within such NOTICE file, excluding those notices that do not
++          pertain to any part of the Derivative Works, in at least one
++          of the following places: within a NOTICE text file distributed
++          as part of the Derivative Works; within the Source form or
++          documentation, if provided along with the Derivative Works; or,
++          within a display generated by the Derivative Works, if and
++          wherever such third-party notices normally appear. The contents
++          of the NOTICE file are for informational purposes only and
++          do not modify the License. You may add Your own attribution
++          notices within Derivative Works that You distribute, alongside
++          or as an addendum to the NOTICE text from the Work, provided
++          that such additional attribution notices cannot be construed
++          as modifying the License.
++
++      You may add Your own copyright statement to Your modifications and
++      may provide additional or different license terms and conditions
++      for use, reproduction, or distribution of Your modifications, or
++      for any such Derivative Works as a whole, provided Your use,
++      reproduction, and distribution of the Work otherwise complies with
++      the conditions stated in this License.
++
++   5. Submission of Contributions. Unless You explicitly state otherwise,
++      any Contribution intentionally submitted for inclusion in the Work
++      by You to the Licensor shall be under the terms and conditions of
++      this License, without any additional terms or conditions.
++      Notwithstanding the above, nothing herein shall supersede or modify
++      the terms of any separate license agreement you may have executed
++      with Licensor regarding such Contributions.
++
++   6. Trademarks. This License does not grant permission to use the trade
++      names, trademarks, service marks, or product names of the Licensor,
++      except as required for reasonable and customary use in describing the
++      origin of the Work and reproducing the content of the NOTICE file.
++
++   7. Disclaimer of Warranty. Unless required by applicable law or
++      agreed to in writing, Licensor provides the Work (and each
++      Contributor provides its Contributions) on an "AS IS" BASIS,
++      WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or
++      implied, including, without limitation, any warranties or conditions
++      of TITLE, NON-INFRINGEMENT, MERCHANTABILITY, or FITNESS FOR A
++      PARTICULAR PURPOSE. You are solely responsible for determining the
++      appropriateness of using or redistributing the Work and assume any
++      risks associated with Your exercise of permissions under this License.
++
++   8. Limitation of Liability. In no event and under no legal theory,
++      whether in tort (including negligence), contract, or otherwise,
++      unless required by applicable law (such as deliberate and grossly
++      negligent acts) or agreed to in writing, shall any Contributor be
++      liable to You for damages, including any direct, indirect, special,
++      incidental, or consequential damages of any character arising as a
++      result of this License or out of the use or inability to use the
++      Work (including but not limited to damages for loss of goodwill,
++      work stoppage, computer failure or malfunction, or any and all
++      other commercial damages or losses), even if such Contributor
++      has been advised of the possibility of such damages.
++
++   9. Accepting Warranty or Additional Liability. While redistributing
++      the Work or Derivative Works thereof, You may choose to offer,
++      and charge a fee for, acceptance of support, warranty, indemnity,
++      or other liability obligations and/or rights consistent with this
++      License. However, in accepting such obligations, You may act only
++      on Your own behalf and on Your sole responsibility, not on behalf
++      of any other Contributor, and only if You agree to indemnify,
++      defend, and hold each Contributor harmless for any liability
++      incurred by, or claims asserted against, such Contributor by reason
++      of your accepting any such warranty or additional liability.
++
++   END OF TERMS AND CONDITIONS
++
++   APPENDIX: How to apply the Apache License to your work.
++
++      To apply the Apache License to your work, attach the following
++      boilerplate notice, with the fields enclosed by brackets "[]"
++      replaced with your own identifying information. (Don't include
++      the brackets!)  The text should be enclosed in the appropriate
++      comment syntax for the file format. We also recommend that a
++      file or class name and description of purpose be included on the
++      same "printed page" as the copyright notice for easier
++      identification within third-party archives.
++
++   Copyright [yyyy] [name of copyright owner]
++
++   Licensed under the Apache License, Version 2.0 (the "License");
++   you may not use this file except in compliance with the License.
++   You may obtain a copy of the License at
++
++       http://www.apache.org/licenses/LICENSE-2.0
++
++   Unless required by applicable law or agreed to in writing, software
++   distributed under the License is distributed on an "AS IS" BASIS,
++   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++   See the License for the specific language governing permissions and
++   limitations under the License.
+diff --git a/native/config.h b/native/config.h
+new file mode 100644
+index 0000000..52c1df8
+--- /dev/null
++++ b/native/config.h
+@@ -0,0 +1,6 @@
++#pragma once
++#define BUILD_OS "Linux"
++#define BUILD_CPU "aarch64"
++#define BUILD_LIBRARY_SUFFIX ".so"
++#define BUILD_LIBDIR "."
++#define BUILD_DATADIR "."
+diff --git a/native/frame_glx.c b/native/frame_glx.c
+new file mode 100644
+index 0000000..43060c2
+--- /dev/null
++++ b/native/frame_glx.c
+@@ -0,0 +1,51 @@
++#include <GL/glx.h>
++#include <SDL2/SDL.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#define XR_USE_PLATFORM_XLIB
++#define XR_USE_GRAPHICS_API_OPENGL
++#include "openxr.h"
++#include "openxr_platform.h"
++
++static SDL_Window *window;
++static SDL_GLContext context;
++static XrGraphicsBindingOpenGLXlibKHR binding;
++
++void Frame_CreateContext(void) {
++    if (SDL_InitSubSystem(SDL_INIT_VIDEO) != 0) goto fail;
++    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 4);
++    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
++    SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_COMPATIBILITY);
++    window = SDL_CreateWindow("Doom3Frame", 0, 0, 64, 64, SDL_WINDOW_OPENGL | SDL_WINDOW_HIDDEN);
++    if (!window || !(context = SDL_GL_CreateContext(window))) goto fail;
++    binding.type = XR_TYPE_GRAPHICS_BINDING_OPENGL_XLIB_KHR;
++    binding.xDisplay = glXGetCurrentDisplay();
++    binding.glxContext = glXGetCurrentContext();
++    binding.glxDrawable = glXGetCurrentDrawable();
++    if (!binding.xDisplay || !binding.glxContext || !binding.glxDrawable) goto fail;
++    unsigned int id = 0;
++    glXQueryDrawable(binding.xDisplay, binding.glxDrawable, GLX_FBCONFIG_ID, &id);
++    int attributes[] = { GLX_FBCONFIG_ID, (int)id, None };
++    int count = 0;
++    GLXFBConfig *configs = glXChooseFBConfig(binding.xDisplay, DefaultScreen(binding.xDisplay), attributes, &count);
++    if (!configs || count != 1) goto fail;
++    binding.glxFBConfig = configs[0];
++    XFree(configs);
++    XVisualInfo *visual = glXGetVisualFromFBConfig(binding.xDisplay, binding.glxFBConfig);
++    if (!visual) goto fail;
++    binding.visualid = visual->visualid;
++    XFree(visual);
++    return;
++fail:
++    fprintf(stderr, "Doom3Frame could not create the GLX graphics binding: %s\n", SDL_GetError());
++    exit(1);
++}
++const void *Frame_GraphicsBinding(void) { return &binding; }
++void ActivateContext(void) { if (SDL_GL_MakeCurrent(window, context)) abort(); }
++void DeactivateContext(void) { if (SDL_GL_MakeCurrent(window, NULL)) abort(); }
++void Frame_DestroyContext(void) {
++    SDL_GL_DeleteContext(context);
++    SDL_DestroyWindow(window);
++    SDL_QuitSubSystem(SDL_INIT_VIDEO);
++}
+diff --git a/native/launch.py b/native/launch.py
+new file mode 100755
+index 0000000..db3ce07
+--- /dev/null
++++ b/native/launch.py
+@@ -0,0 +1,32 @@
++#!/usr/bin/env python3
++"""Start Doom3Frame with the original Steam archives and per-user saves."""
++import os
++from pathlib import Path
++import re
++import sys
++
++def vdf_values(path, key):
++    if not path.is_file():
++        return []
++    contents = path.read_text(errors="replace")
++    return [value.replace(r"\\", "\\") for value in
++            re.findall(r'"' + key + r'"\s*"((?:\\.|[^"\\])*)"', contents, re.I)]
++
++def game_directory():
++    steam = Path.home() / ".local/share/Steam"
++    for root in [steam, *map(Path, vdf_values(steam / "steamapps/libraryfolders.vdf", "path"))]:
++        apps = root / "steamapps"
++        for name in vdf_values(apps / "appmanifest_9050.acf", "installdir"):
++            game = apps / "common" / name
++            if all((game / "base" / f"pak{i:03d}.pk4").is_file() for i in range(9)):
++                return game
++    sys.exit("Install the original Doom 3 (Steam app 9050) before launching Doom3Frame.")
++
++here = Path(__file__).resolve().parent
++game = game_directory()
++user = Path(os.getenv("XDG_DATA_HOME") or Path.home() / ".local/share") / "Doom3Frame"
++user.mkdir(parents=True, exist_ok=True)
++os.environ.update(USER_FILES=str(user), DOOM3_FRAME_DATA=str(game),
++                  DOOM3_FRAME_SUPPORT=str(here / "vr-support"), SDL_VIDEODRIVER="x11")
++os.execv(here / "Doom3Frame", [str(here / "Doom3Frame"), *sys.argv[1:]])
++
+diff --git a/native/package.py b/native/package.py
+new file mode 100644
+index 0000000..e9309d8
+--- /dev/null
++++ b/native/package.py
+@@ -0,0 +1,34 @@
++#!/usr/bin/env python3
++"""Package a Linux ARM64 build with the VR support files."""
++import argparse
++from pathlib import Path
++import shutil
++from zipfile import ZipFile, ZIP_DEFLATED
++
++parser = argparse.ArgumentParser()
++parser.add_argument("build", type=Path)
++parser.add_argument("loader", type=Path)
++parser.add_argument("destination", type=Path)
++args = parser.parse_args()
++here = Path(__file__).resolve().parent
++main = here.parent / "app/src/main"
++out = args.destination
++(out / "lib").mkdir(parents=True, exist_ok=True)
++for name in ["LICENSE", "COPYING.txt"]:
++    shutil.copy2(here.parent / name, out / name)
++for name in ["Doom3Frame", "base.so"]:
++    shutil.copy2(args.build / name, out / name)
++shutil.copy2(here / "LICENSE.OpenXR", out / "lib/LICENSE.OpenXR")
++shutil.copy2(args.loader, out / "lib/libopenxr_loader.so.1")
++shutil.copy2(here / "launch.py", out / "launch.py")
++(out / "launch.py").chmod(0o755)
++support = out / "vr-support/base"
++support.mkdir(parents=True, exist_ok=True)
++src = main / "pk4/pak399"
++with ZipFile(support / "pak399.pk4", "w", ZIP_DEFLATED) as archive:
++    for file in sorted(src.rglob("*")):
++        if file.is_file():
++            archive.write(file, file.relative_to(src))
++for file in (main / "assets").glob("quest?_default.cfg"):
++    shutil.copy2(file, support / file.name)
++
+diff --git a/native/sources.mk b/native/sources.mk
+new file mode 100644
+index 0000000..1f73565
+--- /dev/null
++++ b/native/sources.mk
+@@ -0,0 +1,13 @@
++# Use the same engine and game module source inventories as the Quest build.
++include mobile/Android.mk
++engine_sources := $(LOCAL_SRC_FILES)
++include mobile/Android_game.mk
++engine:
++	@echo $(engine_sources)
++game_sources := $(LOCAL_SRC_FILES)
++game:
++	@echo $(game_sources)
++include ../../SupportLibs/jpeg8d/Android.mk
++jpeg:
++	@echo $(addprefix ../../SupportLibs/jpeg8d/,$(LOCAL_SRC_FILES))
++.PHONY: engine game jpeg
