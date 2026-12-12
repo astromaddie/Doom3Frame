@@ -1,0 +1,445 @@
+From 4a3918edd807fa0a492c5ec117c4576c27ba6013 Mon Sep 17 00:00:00 2001
+From: Madison <astromaddie@gmail.com>
+Date: Sat, 12 Dec 2026 11:29:43 +0900
+Subject: [PATCH] Skip hidden pixels and reduce lighting and glow costs in Hell
+ on Steam Frame
+
+---
+ app/src/main/jni/Doom3Quest/VrBase.c          |  12 ++
+ app/src/main/jni/Doom3Quest/VrFramebuffer.c   |   8 ++
+ app/src/main/jni/Doom3Quest/VrRenderer.c      |  78 ++++++++++++
+ .../neo/renderer/Model_prt.cpp                |  25 +++-
+ .../neo/renderer/draw_gles3_multiview.cpp     | 111 ++++++++++++++++++
+ docs/STEAM_FRAME.md                           |  17 ++-
+ native/frame_visibility.h                     |  17 +++
+ 7 files changed, 264 insertions(+), 4 deletions(-)
+ create mode 100644 native/frame_visibility.h
+
+diff --git a/app/src/main/jni/Doom3Quest/VrBase.c b/app/src/main/jni/Doom3Quest/VrBase.c
+index 0693ece..d7bc998 100644
+--- a/app/src/main/jni/Doom3Quest/VrBase.c
++++ b/app/src/main/jni/Doom3Quest/VrBase.c
+@@ -1,4 +1,10 @@
+ #include "VrBase.h"
++#ifdef DOOM3_NATIVE_FRAME
++#include "frame_visibility.h"
++
++static bool frameVisibilityMask;
++bool Frame_HasVisibilityMask(void) { return frameVisibilityMask; }
++#endif
+ 
+ #include <ctype.h>
+ #include <stdio.h>
+@@ -48,6 +54,12 @@ static int VR_FrameExtensions(const char** extensions) {
+ 	if (XR_SUCCEEDED(xrEnumerateInstanceExtensionProperties(NULL, count, &count, available)) &&
+ 		VR_FrameHasExtension(available, count, graphicsExtension)) {
+ 		extensions[enabled++] = graphicsExtension;
++#ifdef DOOM3_NATIVE_FRAME
++		frameVisibilityMask = VR_FrameHasExtension(available, count, XR_KHR_VISIBILITY_MASK_EXTENSION_NAME);
++		if (frameVisibilityMask) {
++			extensions[enabled++] = XR_KHR_VISIBILITY_MASK_EXTENSION_NAME;
++		}
++#endif
+ #ifndef DOOM3_NATIVE_FRAME
+ 		bool androidContext = VR_FrameHasExtension(available, count, XR_KHR_ANDROID_CREATE_INSTANCE_EXTENSION_NAME);
+ 		VR_SetPlatformFLag(VR_PLATFORM_EXTENSION_INSTANCE, androidContext);
+diff --git a/app/src/main/jni/Doom3Quest/VrFramebuffer.c b/app/src/main/jni/Doom3Quest/VrFramebuffer.c
+index 1d53ce3..d97f10e 100644
+--- a/app/src/main/jni/Doom3Quest/VrFramebuffer.c
++++ b/app/src/main/jni/Doom3Quest/VrFramebuffer.c
+@@ -1,6 +1,9 @@
+ #include "VrMath.h"
+ #include <string.h>
+ #include "VrFramebuffer.h"
++#ifdef DOOM3_NATIVE_FRAME
++#include "frame_visibility.h"
++#endif
+ #include "SDL_opengl.h"
+ 
+ #include <stdlib.h>
+@@ -661,6 +664,11 @@ int ovrApp_HandleXrEvents(ovrApp* app) {
+ 		}
+ 
+ 		switch (baseEventHeader->type) {
++#ifdef DOOM3_NATIVE_FRAME
++			case XR_TYPE_EVENT_DATA_VISIBILITY_MASK_CHANGED_KHR:
++				Frame_InvalidateVisibilityMask();
++				break;
++#endif
+ 			case XR_TYPE_EVENT_DATA_EVENTS_LOST:
+ 				ALOGV("xrPollEvent: received XR_TYPE_EVENT_DATA_EVENTS_LOST event");
+ 				break;
+diff --git a/app/src/main/jni/Doom3Quest/VrRenderer.c b/app/src/main/jni/Doom3Quest/VrRenderer.c
+index 8f488e0..95b0c1c 100644
+--- a/app/src/main/jni/Doom3Quest/VrRenderer.c
++++ b/app/src/main/jni/Doom3Quest/VrRenderer.c
+@@ -2,6 +2,9 @@
+ #include "VrBase.h"
+ #include "VrInput.h"
+ #include "VrRenderer.h"
++#ifdef DOOM3_NATIVE_FRAME
++#include "frame_visibility.h"
++#endif
+ 
+ #include <assert.h>
+ #include <string.h>
+@@ -357,6 +360,81 @@ bool VR_PollInput( engine_t* engine ) {
+ 	return true;
+ }
+ 
++#ifdef DOOM3_NATIVE_FRAME
++// The render thread polls visibility changes before waiting for each frame.
++static XrSession maskSession;
++static XrVector2f outline[2][64];
++static uint32_t outlineCount;
++
++void Frame_InvalidateVisibilityMask(void) {
++	maskSession = XR_NULL_HANDLE;
++}
++
++static uint32_t ReadVisibilityLoop(ovrApp *app) {
++	PFN_xrGetVisibilityMaskKHR query = NULL;
++	if (XR_FAILED(xrGetInstanceProcAddr(app->Instance, "xrGetVisibilityMaskKHR",
++			(PFN_xrVoidFunction*)&query)) || !query) return 0;
++
++	uint32_t count = 0;
++	for (int eye = 0; eye < 2; ++eye) {
++		XrVector2f vertices[64];
++		uint32_t indices[64];
++		XrVisibilityMaskKHR mask = {XR_TYPE_VISIBILITY_MASK_KHR, NULL, 64, 0, vertices, 64, 0, indices};
++		if (XR_FAILED(query(app->Session, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, eye,
++				XR_VISIBILITY_MASK_TYPE_LINE_LOOP_KHR, &mask))) return 0;
++
++		// Fall back to the full image for unavailable, oversized or incompatible loops.
++		if (mask.indexCountOutput < 3 || mask.indexCountOutput >= 64 ||
++				mask.vertexCountOutput > 64 || (eye && mask.indexCountOutput != count)) return 0;
++		count = mask.indexCountOutput;
++		for (uint32_t i = 0; i < count; ++i) {
++			if (indices[i] >= mask.vertexCountOutput) return 0;
++			outline[eye][i] = vertices[indices[i]];
++		}
++		outline[eye][count] = outline[eye][0];
++
++		// Extending the outline radially requires each edge to face the origin.
++		// Reject folds or a loop that doesn't surround the view axis.
++		float winding = 0.0f;
++		for (uint32_t i = 0; i < count; ++i) {
++			const XrVector2f a = outline[eye][i], b = outline[eye][i + 1];
++			const float cross = a.x * b.y - a.y * b.x;
++			if (i == 0) winding = cross;
++			if (!isfinite(cross) || !(cross * winding > 0.0f)) return 0;
++		}
++	}
++	return count + 1;
++}
++
++int Frame_VisibilityLoop(float *points, unsigned capacity) {
++	if (!Frame_HasVisibilityMask() || !renderFrameValid || !renderShouldRender ||
++			vrConfig[VR_CONFIG_MODE] != VR_MODE_STEREO_6DOF) return 0;
++
++	ovrApp *app = &VR_GetEngine()->appState;
++	if (maskSession != app->Session) {
++		maskSession = app->Session;
++		outlineCount = ReadVisibilityLoop(app);
++	}
++	if (!outlineCount || outlineCount > capacity) return 0;
++
++	// OpenXR supplies points at z = -1. Use the same symmetric FOV as the
++	// submitted projection and leave an extra 8% around the visible region.
++	const XrFovf fov = frameSlots[slotActive].fov;
++	if (fov.angleLeft != -fov.angleRight || fov.angleDown != -fov.angleUp ||
++			!(fov.angleRight > 0.0f && fov.angleUp > 0.0f &&
++			  fov.angleRight < M_PI_2 && fov.angleUp < M_PI_2)) return 0;
++	const float sx = 1.08f / tanf(fov.angleRight);
++	const float sy = 1.08f / tanf(fov.angleUp);
++	for (uint32_t i = 0; i < outlineCount; ++i) {
++		for (int eye = 0; eye < 2; ++eye) {
++			*points++ = outline[eye][i].x * sx;
++			*points++ = outline[eye][i].y * sy;
++		}
++	}
++	return outlineCount;
++}
++#endif
++
+ bool VR_WaitFrame( engine_t* engine ) {
+ 	if (ovrApp_HandleXrEvents(&engine->appState)) {
+ 		VR_Recenter(engine);
+diff --git a/app/src/main/jni/d3es-multithread-master/neo/renderer/Model_prt.cpp b/app/src/main/jni/d3es-multithread-master/neo/renderer/Model_prt.cpp
+index b84eeba..6fe2a40 100644
+--- a/app/src/main/jni/d3es-multithread-master/neo/renderer/Model_prt.cpp
++++ b/app/src/main/jni/d3es-multithread-master/neo/renderer/Model_prt.cpp
+@@ -28,6 +28,9 @@ If you have questions concerning this license or the applicable additional terms
+ 
+ #include "sys/platform.h"
+ #include "renderer/tr_local.h"
++#ifdef DOOM3_NATIVE_FRAME
++#include "renderer/RenderWorld_local.h"
++#endif
+ 
+ #include "renderer/Model_local.h"
+ 
+@@ -65,14 +68,14 @@ void idRenderModelPrt::TouchData( void ) {
+ #ifdef DOOM3_NATIVE_FRAME
+ // Use the shared view for both eyes. Keep a core of smoke until the
+ // viewer is inside the burst. Fade extra layers as they fill the view.
+-static bool FrameFadeExplosionSmoke( const particleGen_t &g, idDrawVert *quad ) {
++static bool FrameFadeExplosionLayer( const particleGen_t &g, idDrawVert *quad, bool glow ) {
+ 	const idVec3 center = ( quad[0].xyz + quad[3].xyz ) * 0.5f;
+ 	const idVec3 world = g.renderEnt->origin + center * g.renderEnt->axis;
+ 	const float depth = ( world - g.renderView->vieworg ) * g.renderView->viewaxis[0];
+ 	const float radius = ( quad[1].xyz - quad[0].xyz ).Length() * 0.5f;
+ 	// Keep two of the twelve inner sprites and one of the five outer
+ 	// sprites closer to the viewer. Never choose by frame or by eye.
+-	const float full = radius * ( g.index % 6 == 0 ? 0.75f : 1.6f );
++	const float full = radius * ( glow ? 0.8f : ( g.index % 6 == 0 ? 0.75f : 1.6f ) );
+ 	if ( depth >= full ) {
+ 		return true;
+ 	}
+@@ -83,6 +86,16 @@ static bool FrameFadeExplosionSmoke( const particleGen_t &g, idDrawVert *quad )
+ 	}
+ 	const float t = ( depth - start ) / ( full - start );
+ 	const float fade = t * t * ( 3.0f - 2.0f * t );
++	// Secondary flashes blend additively. Their RGB controls brightness.
++	if ( glow ) {
++		for ( int c = 0; c < 3; ++c ) {
++			const byte value = (byte)( quad[0].color[c] * fade + 0.5f );
++			for ( int i = 0; i < 4; ++i ) {
++				quad[i].color[c] = value;
++			}
++		}
++		return quad[0].color[0] || quad[0].color[1] || quad[0].color[2];
++	}
+ 	const byte alpha = (byte)( quad[0].color[3] * fade + 0.5f );
+ 	for ( int i = 0; i < 4; ++i ) {
+ 		quad[i].color[3] = alpha;
+@@ -195,6 +208,12 @@ idRenderModel *idRenderModelPrt::InstantiateDynamicModel( const struct renderEnt
+ 		const bool flames = stage->orientation == POR_Z && stage->totalParticles == 30 &&
+ 				!idStr::Icmp( effect, "hell1_fire" ) &&
+ 				!idStr::Icmp( material, "textures/particles/pfiresmall2" );
++		// Keep the main impact flash. Only taper the three large glow sprites
++		// when the viewer is inside a burst in Hell.
++		const bool glow = stage->orientation == POR_VIEW && stage->totalParticles == 3 &&
++				!idStr::Icmp( material, "textures/particles/boomboom3" ) &&
++				( !idStr::Icmp( effect, "hellknight_explosion" ) || !idStr::Icmp( effect, "imp_explosion" ) ) &&
++				viewDef->renderWorld && !viewDef->renderWorld->mapName.Icmp( "maps/game/hell1" );
+ 		const bool smoke = stage->orientation == POR_VIEW &&
+ 				( stage->totalParticles == 12 || stage->totalParticles == 5 ) &&
+ 				!idStr::Icmp( material, "textures/particles/barrelpoof" ) &&
+@@ -264,7 +283,7 @@ idRenderModel *idRenderModelPrt::InstantiateDynamicModel( const struct renderEnt
+ 			idDrawVert *particle = verts + numVerts;
+ 			const int added = stage->CreateParticle( &g, particle );
+ #ifdef DOOM3_NATIVE_FRAME
+-			if ( smoke && added == 4 && !FrameFadeExplosionSmoke( g, particle ) ) {
++			if ( ( smoke || glow ) && added == 4 && !FrameFadeExplosionLayer( g, particle, glow ) ) {
+ 				continue;
+ 			}
+ 			if ( flames ) {
+diff --git a/app/src/main/jni/d3es-multithread-master/neo/renderer/draw_gles3_multiview.cpp b/app/src/main/jni/d3es-multithread-master/neo/renderer/draw_gles3_multiview.cpp
+index 891a654..b529597 100644
+--- a/app/src/main/jni/d3es-multithread-master/neo/renderer/draw_gles3_multiview.cpp
++++ b/app/src/main/jni/d3es-multithread-master/neo/renderer/draw_gles3_multiview.cpp
+@@ -20,6 +20,38 @@
+ #include "renderer/VertexCache.h"
+ 
+ #include "tr_local.h"
++#ifdef DOOM3_NATIVE_FRAME
++#include "renderer/RenderWorld_local.h"
++#include "frame_visibility.h"
++
++static shaderProgram_t maskShader;
++static GLint hiddenPoints = -1;
++
++static bool FrameHellView() {
++	const idRenderWorldLocal *world = backEnd.viewDef->renderWorld;
++	return world && !world->mapName.Icmp("maps/game/hell1") &&
++			!backEnd.viewDef->isSubview && !backEnd.viewDef->superView &&
++			!backEnd.viewDef->renderView.bloomFXPass && !backEnd.viewDef->numClipPlanes;
++}
++
++// Hell's overlapping lights sample up to five maps per fragment. Use
++// trilinear filtering for this pass only, retaining each image's wrap mode.
++static GLuint frameLightSampler[2];
++static GLuint frameBoundSampler[5];
++static bool frameFilterLights;
++
++static void FrameBindLightSampler(int unit, const idImage *image) {
++	if (!frameFilterLights) {
++		return;
++	}
++	const GLuint sampler = image->filter == TF_DEFAULT && image->type == TT_2D
++			? frameLightSampler[image->repeat == TR_REPEAT ? 0 : 1] : 0;
++	if (sampler != frameBoundSampler[unit]) {
++		glBindSampler(unit, sampler);
++		frameBoundSampler[unit] = sampler;
++	}
++}
++#endif
+ 
+ #include "glsl/glsl_shaders.h"
+ 
+@@ -391,6 +423,45 @@ RB_GLSL_InitShaders
+ =================
+ */
+ static bool RB_GLSL_InitShaders(void) {
++#ifdef DOOM3_NATIVE_FRAME
++	if (maskShader.program && glIsProgram(maskShader.program)) {
++		glDeleteProgram(maskShader.program);
++		glDeleteShader(maskShader.vertexShader);
++		glDeleteShader(maskShader.fragmentShader);
++	}
++	static const char maskVP[] = R"(
++#version 300 es
++#extension GL_OVR_multiview2 : require
++layout(num_views=2) in;
++uniform highp vec4 points[64];
++void main() {
++	// Each pair runs from the padded visibility loop to outside the viewport.
++	vec4 pair = points[gl_VertexID / 2];
++	vec2 vertex = gl_ViewID_OVR == 0u ? pair.xy : pair.zw;
++	gl_Position = vec4(vertex * (gl_VertexID % 2 == 0 ? 1.0 : 3.0), -1.0, 1.0);
++}
++)";
++	static const char maskFP[] = R"(
++#version 300 es
++precision mediump float;
++layout(location=0) out vec4 color;
++void main() { color = vec4(0.0, 0.0, 0.0, 1.0); }
++)";
++	R_LoadGLSLShader(maskVP, &maskShader, GL_VERTEX_SHADER);
++	R_LoadGLSLShader(maskFP, &maskShader, GL_FRAGMENT_SHADER);
++	if (!R_LinkGLSLShader(&maskShader, "frameMask")) return false;
++	hiddenPoints = glGetUniformLocation(maskShader.program, "points[0]");
++
++	if (frameLightSampler[0]) glDeleteSamplers(2, frameLightSampler);
++	glGenSamplers(2, frameLightSampler);
++	for (int i = 0; i < 2; ++i) {
++		const GLint wrap = i == 0 ? GL_REPEAT : GL_CLAMP_TO_EDGE;
++		glSamplerParameteri(frameLightSampler[i], GL_TEXTURE_WRAP_S, wrap);
++		glSamplerParameteri(frameLightSampler[i], GL_TEXTURE_WRAP_T, wrap);
++		glSamplerParameteri(frameLightSampler[i], GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
++		glSamplerParameteri(frameLightSampler[i], GL_TEXTURE_MAG_FILTER, GL_LINEAR);
++	}
++#endif
+ 
+ 	//Generate buffer for 2 * view matrices
+ 	qglGenBuffers(1, &viewMatricesBuffer);
+@@ -676,6 +747,14 @@ static void RB_GLSL_DrawInteraction(const drawInteraction_t* din) {
+ 
+ 	// set the textures
+ 
++#ifdef DOOM3_NATIVE_FRAME
++	FrameBindLightSampler(0, din->bumpImage);
++	FrameBindLightSampler(1, din->lightFalloffImage);
++	FrameBindLightSampler(2, din->lightImage);
++	FrameBindLightSampler(3, din->diffuseImage);
++	FrameBindLightSampler(4, din->specularImage);
++#endif
++
+ 	// texture 0 will be the per-surface bump map
+ 	// NB: Texture 0 is expected to be active at this point
+ 	din->bumpImage->Bind();
+@@ -1208,6 +1287,11 @@ RB_GLSL_DrawInteractions
+ ==================
+ */
+ void RB_GLSL_DrawInteractions(void) {
++#ifdef DOOM3_NATIVE_FRAME
++	frameFilterLights = FrameHellView() &&
++			globalImages->textureAnisotropy > 1.0f &&
++			globalImages->textureMinFilter == GL_LINEAR_MIPMAP_LINEAR;
++#endif
+ 
+ 	///////////////////////
+ 	// For each light loop
+@@ -1280,6 +1364,17 @@ void RB_GLSL_DrawInteractions(void) {
+ 
+ 	// disable stencil shadow test
+ 	qglStencilFunc(GL_ALWAYS, 128, 255);
++#ifdef DOOM3_NATIVE_FRAME
++	if (frameFilterLights) {
++		for (int unit = 0; unit < 5; ++unit) {
++			if (frameBoundSampler[unit]) {
++				glBindSampler(unit, 0);
++				frameBoundSampler[unit] = 0;
++			}
++		}
++		frameFilterLights = false;
++	}
++#endif
+ }
+ 
+ // NB: oh, a nice global variable. Argh....
+@@ -1701,6 +1796,22 @@ void RB_GLSL_FillDepthBuffer(drawSurf_t** drawSurfs, int numDrawSurfs) {
+ 	// Shader AlphaTest is one
+ 	// Shader Texture Matrix is Identity
+ 
++#ifdef DOOM3_NATIVE_FRAME
++	// Write near depth outside the visible outline before the expensive passes.
++	if (FrameHellView() && hiddenPoints >= 0) {
++		GLfloat xy[64 * 4];
++		const int n = Frame_VisibilityLoop(xy, 64);
++		if (n) {
++			GL_State(GLS_DEPTHFUNC_LESS);
++			GL_Cull(CT_TWO_SIDED);
++			GL_UseProgram(&maskShader);
++			glUniform4fv(hiddenPoints, n, xy);
++			glDrawArrays(GL_TRIANGLE_STRIP, 0, 2 * n);
++			GL_Cull(CT_FRONT_SIDED);
++		}
++	}
++#endif
++
+ 	// If clip planes are enabled in the view, use he "Clip" version of zfill shader
+ 	// and enable the second texture for mirror plane clipping if needed
+ 	if ( backEnd.viewDef->numClipPlanes ) {
+diff --git a/docs/STEAM_FRAME.md b/docs/STEAM_FRAME.md
+index 6523325..1e82377 100644
+--- a/docs/STEAM_FRAME.md
++++ b/docs/STEAM_FRAME.md
+@@ -71,7 +71,22 @@ I skipped three 3-second windows after `ROOM_CHECK`, then counted successful Ope
+ | `4b38939` | 83.7, 80.8, 74.6, 81.5 | 80.2 | 68.8 | 4,919 / 8,710 (56.5%) |
+ | Particle changes | 110.0, 110.9, 100.7 | 107.2 | 95.6 | 2,134 / 6,541 (32.6%) |
+ 
+-I checked both eye images during combat. The targets for this check are higher average and worst-window FPS with less reprojection at the same resolution. The fight still dips below 120 FPS.
++I checked both eye images during combat. The particle changes alone still dipped below 120 FPS.
++
++### Hell at 120 Hz
++
++I used the OpenXR visibility loop for each eye to skip shading outside the lenses. I left an 8% margin around each outline. On this Frame the padded outlines cover about 79% of the left image and 75% of the right. Both images are still 2160 × 2160. The renderer draws the full image if the runtime can't provide a usable pair of outlines.
++
++In Hell's main view I use trilinear filtering for the lighting pass. It can soften textures at grazing angles. The saved anisotropy setting stays at 4× and the other passes keep their usual filters. I also fade the three secondary glow sprites in close Imp and Hell Knight explosions. The main flash stays visible.
++
++I repeated the stationary encounter above on the Frame. I skipped the same nine seconds of warm-up on each launch. I measured 18 seconds per run on the previous build and 30 seconds per run on the new one.
++
++| Native build | FPS per run | Mean FPS | Slowest 3 seconds | Reprojected / presented |
++| --- | --- | --- | --- | --- |
++| `91b60fa` | 115.84, 108.77 | 112.31 | 102.96 | 823 / 4,347 |
++| Visibility mask, lighting and glow changes | 120.00, 120.01, 120.01 | 120.01 | 119.98 | 0 / 10,861 |
++
++I counted 0 gaps in predicted display times on the new build. SteamVR reported 0 dropped frames. My target for a locked run is one stereo submission per display interval at 120 Hz, with no reprojections or drops. These numbers cover this encounter after warm-up. I checked the full eye images and 1:1 crops from both eyes.
+ 
+ ## Lepton build
+ 
+diff --git a/native/frame_visibility.h b/native/frame_visibility.h
+new file mode 100644
+index 0000000..b096887
+--- /dev/null
++++ b/native/frame_visibility.h
+@@ -0,0 +1,17 @@
++#pragma once
++
++#include <stdbool.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++bool Frame_HasVisibilityMask(void);
++void Frame_InvalidateVisibilityMask(void);
++
++// One vec4 per vertex, with the two eyes in xy and zw. Includes the closing point.
++int Frame_VisibilityLoop(float *points, unsigned capacity);
++
++#ifdef __cplusplus
++}
++#endif
