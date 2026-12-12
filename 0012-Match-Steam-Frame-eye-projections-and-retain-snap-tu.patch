@@ -1,0 +1,532 @@
+From 62c27844b4b0d408dc4fd5671a9ffd0a013dd199 Mon Sep 17 00:00:00 2001
+From: Madison <astromaddie@gmail.com>
+Date: Sat, 12 Dec 2026 14:50:36 +0900
+Subject: [PATCH] Match Steam Frame eye projections and retain snap turns
+ between ticks
+
+---
+ .../jni/Doom3Quest/Doom3Quest_SurfaceView.c   |   3 +
+ app/src/main/jni/Doom3Quest/VrInput.h         |   3 +
+ app/src/main/jni/Doom3Quest/VrInputDefault.c  |  42 +++++++
+ app/src/main/jni/Doom3Quest/VrRenderer.c      | 108 +++++++++++++++---
+ .../neo/game/Game_local.cpp                   |   5 +
+ .../neo/game/Player.cpp                       |  10 +-
+ .../d3es-multithread-master/neo/game/Player.h |   1 +
+ .../neo/renderer/draw_gles3_multiview.cpp     |  90 +++++++++++----
+ docs/STEAM_FRAME.md                           |  10 +-
+ native/frame_visibility.h                     |   7 ++
+ 10 files changed, 241 insertions(+), 38 deletions(-)
+
+diff --git a/app/src/main/jni/Doom3Quest/Doom3Quest_SurfaceView.c b/app/src/main/jni/Doom3Quest/Doom3Quest_SurfaceView.c
+index f397a0c..9bb9c35 100644
+--- a/app/src/main/jni/Doom3Quest/Doom3Quest_SurfaceView.c
++++ b/app/src/main/jni/Doom3Quest/Doom3Quest_SurfaceView.c
+@@ -363,6 +363,9 @@ void VR_GetMove( float *joy_forward, float *joy_side, float *hmd_forward, float
+ 	//*roll = vr.hmdorientation_temp[ROLL] - vr.hmdorientation_offset[ROLL];
+ 	//*yaw = vr.hmdorientation_temp[YAW] + vr.snapTurn;
+     *yaw = vr.snapTurn;
++#ifdef DOOM3_NATIVE_FRAME
++    *yaw += IN_FrameTakeSnap();
++#endif
+ 
+ 	hmdposition_last[0] = pVRClientInfo->hmdposition_last[0];
+ 	hmdposition_last[1] = pVRClientInfo->hmdposition_last[1];
+diff --git a/app/src/main/jni/Doom3Quest/VrInput.h b/app/src/main/jni/Doom3Quest/VrInput.h
+index f9839fb..fad6dda 100644
+--- a/app/src/main/jni/Doom3Quest/VrInput.h
++++ b/app/src/main/jni/Doom3Quest/VrInput.h
+@@ -28,6 +28,9 @@ typedef enum ovrButton_ {
+ 	ovrButton_EnumSize = 0x7fffffff
+ } ovrButton;
+ 
++#ifdef DOOM3_NATIVE_FRAME
++int IN_FrameTakeSnap(void);
++#endif
+ void IN_VRInit( engine_t *engine );
+ void IN_VRInputFrame( engine_t* engine );
+ uint32_t IN_VRGetButtonState( int controllerIndex );
+diff --git a/app/src/main/jni/Doom3Quest/VrInputDefault.c b/app/src/main/jni/Doom3Quest/VrInputDefault.c
+index bb70af1..906ae83 100644
+--- a/app/src/main/jni/Doom3Quest/VrInputDefault.c
++++ b/app/src/main/jni/Doom3Quest/VrInputDefault.c
+@@ -11,6 +11,7 @@ Authors		:	Simon Brown, Lubos Vonasek
+ #include <android/keycodes.h>
+ #endif
+ #include <sys/time.h>
++#include <math.h>
+ 
+ #include "VrInput.h"
+ 
+@@ -50,6 +51,29 @@ uint32_t offhandButtonsOld;
+ 
+ void Doom3Quest_HapticEvent(const char* event, int position, int flags, int intensity, float angle, float yHeight );
+ 
++#ifdef DOOM3_NATIVE_FRAME
++// Stick samples arrive at display rate. Keep the edge until a usercmd
++// consumes it, including when asynchronous input is enabled.
++static int pendingSnap;
++static int snapDirection;
++
++int IN_FrameTakeSnap(void) {
++    return __atomic_exchange_n(&pendingSnap, 0, __ATOMIC_RELAXED);
++}
++
++static void FrameSampleSnap(float x, float y, int angle) {
++    const float horizontal = fabsf(x);
++    if (horizontal <= 0.30f) snapDirection = 0;
++    if (horizontal < 0.55f || horizontal < fabsf(y)) return;
++
++    const int direction = x > 0 ? -1 : 1;
++    if (direction != snapDirection) {
++        snapDirection = direction;
++        __atomic_fetch_add(&pendingSnap, direction * angle, __ATOMIC_RELAXED);
++    }
++}
++#endif
++
+ void HandleInput_Default(int controlscheme, int switchsticks)
+ {
+ 	int primaryController = 1 - controlscheme;
+@@ -109,6 +133,14 @@ void HandleInput_Default(int controlscheme, int switchsticks)
+ 
+     controlMouse(inMenu);
+ 
++#ifdef DOOM3_NATIVE_FRAME
++    if (inMenu || (inCinematic && !pVRClientInfo->vehicleMode)) {
++        IN_FrameTakeSnap();
++        snapDirection = 0;
++        pVRClientInfo->snapTurn = 0;
++    }
++#endif
++
+     if ( inMenu || inCinematic ) // Specific cases where we need to interact using mouse etc
+     {
+ 	    //Lubos BEGIN
+@@ -289,6 +321,16 @@ void HandleInput_Default(int controlscheme, int switchsticks)
+             float joystickX = (joyx[0] + joyx[1] + joyx[2] + joyx[3]) / 4.0f;
+ 
+ 
++#ifdef DOOM3_NATIVE_FRAME
++            if (vr_turn_mode == 0) {
++                FrameSampleSnap(pPrimaryJoystick.x, pPrimaryJoystick.y, (int)vr_turn_angle);
++                joystickX = 0; // Only smooth turning uses the filtered axis.
++            } else {
++                IN_FrameTakeSnap();
++                snapDirection = 0;
++            }
++#endif
++
+             //No snap turn when using mounted gun
+             //Lubos BEGIN
+             pVRClientInfo->snapTurn = 0;
+diff --git a/app/src/main/jni/Doom3Quest/VrRenderer.c b/app/src/main/jni/Doom3Quest/VrRenderer.c
+index 95b0c1c..ede6e12 100644
+--- a/app/src/main/jni/Doom3Quest/VrRenderer.c
++++ b/app/src/main/jni/Doom3Quest/VrRenderer.c
+@@ -34,6 +34,11 @@ typedef struct {
+ static pthread_mutex_t frameLock = PTHREAD_MUTEX_INITIALIZER;
+ static vrFrameState_t frameSlots[VR_FRAME_SLOTS];
+ static int slotActive = 0;
++#ifdef DOOM3_NATIVE_FRAME
++static bool useEyeFov;
++static frameProjection_t eyeProjection[2];
++
++#endif
+ static int64_t publishCount = 0;
+ static int64_t consumeCount = 0;
+ static XrTime lastWaitTime = 0;
+@@ -319,11 +324,43 @@ bool VR_PollInput( engine_t* engine ) {
+ 		IN_VRInputFrame(engine);
+ 		return false;
+ 	}
++#ifdef DOOM3_NATIVE_FRAME
++	// Doom culls symmetrically. Enclose both asymmetric eye frusta in a
++	// common square, with a little extra room for rotation after rendering.
++	float outer = 0.0f;
++	for (int eye = 0; eye < 2; ++eye) {
++		XrFovf *v = &views[eye].fov;
++		const float limits[] = {-v->angleLeft, v->angleRight, v->angleUp, -v->angleDown};
++		for (int i = 0; i < 4; ++i) {
++			if (!(limits[i] > 0 && limits[i] < M_PI_2)) {
++				IN_VRInputFrame(engine);
++				return false;
++			}
++			outer = fmaxf(outer, limits[i]);
++		}
++	}
++#endif
+ 	memcpy(projections, views, sizeof(views));
+ 
+ 	// Update controllers
+ 	IN_VRInputFrame(engine);
+ 
++#ifdef DOOM3_NATIVE_FRAME
++	const float margin = 1.04f;
++	for (int eye = 0; eye < 2; ++eye) {
++		XrFovf *v = &projections[eye].fov;
++		v->angleLeft = atanf(margin * tanf(v->angleLeft));
++		v->angleRight = atanf(margin * tanf(v->angleRight));
++		v->angleDown = atanf(margin * tanf(v->angleDown));
++		v->angleUp = atanf(margin * tanf(v->angleUp));
++	}
++	// Round outward to keep the shared projection buffers stable as the FOV changes.
++	float half = ToRadians(ceilf(ToDegrees(atanf(margin * tanf(outer))) / 5.0f) * 5.0f);
++	if (half >= M_PI_2) half = atanf(margin * tanf(outer));
++	fov = (XrFovf){-half, half, half, -half};
++	VR_SetConfigFloat(VR_CONFIG_VIEWPORT_FOVX, ToDegrees(half * 2));
++	VR_SetConfigFloat(VR_CONFIG_VIEWPORT_FOVY, ToDegrees(half * 2));
++#else
+ 	float fovx = 0;
+ 	float fovy = 0;
+ 	for (int eye = 0; eye < ovrMaxNumEyes; eye++) {
+@@ -347,6 +384,7 @@ bool VR_PollInput( engine_t* engine ) {
+ 	VR_SetConfigFloat(VR_CONFIG_VIEWPORT_FOVY, ToDegrees(fovy));
+ 	fov.angleDown = -fovy / 2.0f;
+ 	fov.angleUp = fovy / 2.0f;
++#endif
+ 
+ 	vrFrameState_t* slot = &frameSlots[publishCount % VR_FRAME_SLOTS];
+ 	slot->displayTime = vrGameDisplayTime;
+@@ -365,9 +403,11 @@ bool VR_PollInput( engine_t* engine ) {
+ static XrSession maskSession;
+ static XrVector2f outline[2][64];
+ static uint32_t outlineCount;
++static XrFovf visibleBounds[2];
+ 
+ void Frame_InvalidateVisibilityMask(void) {
+ 	maskSession = XR_NULL_HANDLE;
++	outlineCount = 0;
+ }
+ 
+ static uint32_t ReadVisibilityLoop(ovrApp *app) {
+@@ -406,29 +446,60 @@ static uint32_t ReadVisibilityLoop(ovrApp *app) {
+ 	return count + 1;
+ }
+ 
+-int Frame_VisibilityLoop(float *points, unsigned capacity) {
+-	if (!Frame_HasVisibilityMask() || !renderFrameValid || !renderShouldRender ||
+-			vrConfig[VR_CONFIG_MODE] != VR_MODE_STEREO_6DOF) return 0;
+-
++bool Frame_BeginProjection(frameProjection_t eyes[2]) {
++	const vrFrameState_t *slot = &frameSlots[slotActive];
++	if (!renderFrameValid || !renderShouldRender || !slot->displayTime ||
++			vrConfig[VR_CONFIG_MODE] != VR_MODE_STEREO_6DOF) return false;
+ 	ovrApp *app = &VR_GetEngine()->appState;
+ 	if (maskSession != app->Session) {
+ 		maskSession = app->Session;
+-		outlineCount = ReadVisibilityLoop(app);
++		outlineCount = Frame_HasVisibilityMask() ? ReadVisibilityLoop(app) : 0;
++		memset(visibleBounds, 0, sizeof(visibleBounds));
++		for (int eye = 0; eye < 2; ++eye) {
++			XrFovf *bounds = &visibleBounds[eye];
++			for (uint32_t i = 0; i < outlineCount; ++i) {
++				const float x = atanf(1.02f * outline[eye][i].x);
++				const float y = atanf(1.02f * outline[eye][i].y);
++				bounds->angleLeft = fminf(bounds->angleLeft, x);
++				bounds->angleRight = fmaxf(bounds->angleRight, x);
++				bounds->angleUp = fmaxf(bounds->angleUp, y);
++				bounds->angleDown = fminf(bounds->angleDown, y);
++			}
++		}
++	}
++	for (int eye = 0; eye < 2; ++eye) {
++		// The runtime changes the recommended FOV between frames. Retain the
++		// widest extent seen on each side to avoid a moving image border.
++		const XrFovf requested = slot->views[eye].fov;
++		XrFovf v = visibleBounds[eye];
++		v.angleLeft = fminf(v.angleLeft, requested.angleLeft);
++		v.angleRight = fmaxf(v.angleRight, requested.angleRight);
++		v.angleUp = fmaxf(v.angleUp, requested.angleUp);
++		v.angleDown = fminf(v.angleDown, requested.angleDown);
++		visibleBounds[eye] = v;
++		const float l = tanf(v.angleLeft), r = tanf(v.angleRight);
++		const float b = tanf(v.angleDown), t = tanf(v.angleUp);
++		eyes[eye] = (frameProjection_t){
++			{2 / (r-l), 2 / (t-b)}, {-(r+l) / (r-l), -(t+b) / (t-b)}
++		};
++		eyeProjection[eye] = eyes[eye];
+ 	}
++	useEyeFov = true;
++	return true;
++}
++
++int Frame_VisibilityLoop(float *points, unsigned capacity) {
++	if (!Frame_HasVisibilityMask() || !renderFrameValid || !renderShouldRender ||
++			vrConfig[VR_CONFIG_MODE] != VR_MODE_STEREO_6DOF) return 0;
++
+ 	if (!outlineCount || outlineCount > capacity) return 0;
+ 
+-	// OpenXR supplies points at z = -1. Use the same symmetric FOV as the
+-	// submitted projection and leave an extra 8% around the visible region.
+-	const XrFovf fov = frameSlots[slotActive].fov;
+-	if (fov.angleLeft != -fov.angleRight || fov.angleDown != -fov.angleUp ||
+-			!(fov.angleRight > 0.0f && fov.angleUp > 0.0f &&
+-			  fov.angleRight < M_PI_2 && fov.angleUp < M_PI_2)) return 0;
+-	const float sx = 1.08f / tanf(fov.angleRight);
+-	const float sy = 1.08f / tanf(fov.angleUp);
++	// Use the same tangent-to-clip mapping as the scene, with 8% padding.
++	if (!useEyeFov) return 0;
+ 	for (uint32_t i = 0; i < outlineCount; ++i) {
+ 		for (int eye = 0; eye < 2; ++eye) {
+-			*points++ = outline[eye][i].x * sx;
+-			*points++ = outline[eye][i].y * sy;
++			*points++ = outline[eye][i].x * 1.08f * eyeProjection[eye].scale[0] + eyeProjection[eye].offset[0];
++			*points++ = outline[eye][i].y * 1.08f * eyeProjection[eye].scale[1] + eyeProjection[eye].offset[1];
+ 		}
+ 	}
+ 	return outlineCount;
+@@ -481,6 +552,9 @@ bool VR_WaitFrame( engine_t* engine ) {
+ }
+ 
+ void VR_BeginFrame( engine_t* engine ) {
++#ifdef DOOM3_NATIVE_FRAME
++	useEyeFov = false;
++#endif
+ 	if (!renderFrameValid) {
+ 		return;
+ 	}
+@@ -555,7 +629,11 @@ void VR_FinishFrame( engine_t* engine ) {
+ 			memset(&projection_layer_elements[eye], 0, sizeof(XrCompositionLayerProjectionView));
+ 			projection_layer_elements[eye].type = XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW;
+ 			projection_layer_elements[eye].pose = pose[eye];
++#ifdef DOOM3_NATIVE_FRAME
++			projection_layer_elements[eye].fov = useEyeFov ? visibleBounds[eye] : layerFov;
++#else
+ 			projection_layer_elements[eye].fov = layerFov;
++#endif
+ 
+ 			memset(&projection_layer_elements[eye].subImage, 0, sizeof(XrSwapchainSubImage));
+ 			projection_layer_elements[eye].subImage.swapchain = frameBuffer->ColorSwapChain.Handle;
+diff --git a/app/src/main/jni/d3es-multithread-master/neo/game/Game_local.cpp b/app/src/main/jni/d3es-multithread-master/neo/game/Game_local.cpp
+index 69020e1..4aab0dd 100644
+--- a/app/src/main/jni/d3es-multithread-master/neo/game/Game_local.cpp
++++ b/app/src/main/jni/d3es-multithread-master/neo/game/Game_local.cpp
+@@ -1115,7 +1115,12 @@ void idGameLocal::EvaluateVRMoveMode(idVec3 &viewangles, usercmd_t &cmd, int but
+ 	}
+ 
+ 	//GB - Include Dr. Beefs SnapTurn
++#ifdef DOOM3_NATIVE_FRAME
++	// Each snap is already a discrete stick press, including quick reversals.
++	if ( snapTurn != 0.0f )
++#else
+ 	if ( snapTurn != 0.0 && (commonVr->Sys_Milliseconds() - commonVr->lastComfortTime >= vr_comfortRepeat.GetInteger() || vr_turnmode.GetInteger() == 1) )
++#endif
+ 	{
+ 		idPlayer *player = GetLocalPlayer();
+ 		if (player != nullptr) {
+diff --git a/app/src/main/jni/d3es-multithread-master/neo/game/Player.cpp b/app/src/main/jni/d3es-multithread-master/neo/game/Player.cpp
+index fc7c7ee..2b94303 100644
+--- a/app/src/main/jni/d3es-multithread-master/neo/game/Player.cpp
++++ b/app/src/main/jni/d3es-multithread-master/neo/game/Player.cpp
+@@ -3804,8 +3804,16 @@ void idPlayer::UpdateSkinSetup()
+         }
+         else
+         {
+-            // if crouched more than 16 inches hide the body if enabled.
++#ifdef DOOM3_NATIVE_FRAME
++            // Physical ducking lowers the camera before the hull is crouched.
++            // Keep the shoulders out of the eyes until the player rises again.
++            const float threshold = vr_crouchTriggerDist.GetFloat();
++            const float duck = commonVr->userDuckingAmount * vr_scale.GetFloat();
++            hideBodyForDuck = duck > (hideBodyForDuck ? 0.75f : 1.0f) * threshold;
++            if ( (hideBodyForDuck || IsCrouching()) && vr_crouchHideBody.GetBool() )
++#else
+             if ( (commonVr->headHeightDiff < -16.0f || IsCrouching()) && vr_crouchHideBody.GetBool() )
++#endif
+             {
+                 skinN += handsOnly;
+             }
+diff --git a/app/src/main/jni/d3es-multithread-master/neo/game/Player.h b/app/src/main/jni/d3es-multithread-master/neo/game/Player.h
+index 002d480..759efdf 100644
+--- a/app/src/main/jni/d3es-multithread-master/neo/game/Player.h
++++ b/app/src/main/jni/d3es-multithread-master/neo/game/Player.h
+@@ -450,6 +450,7 @@ public:
+ #ifdef DOOM3_NATIVE_FRAME
+ 	// Tracking sample used to construct renderView at the last simulation tick.
+ 	bool					trackedView = false;
++	bool					hideBodyForDuck = false;
+ 	idMat3					viewTrackingAxis;
+ 	idVec3					viewTrackingPosition;
+ #endif
+diff --git a/app/src/main/jni/d3es-multithread-master/neo/renderer/draw_gles3_multiview.cpp b/app/src/main/jni/d3es-multithread-master/neo/renderer/draw_gles3_multiview.cpp
+index fba0bbf..ac176d5 100644
+--- a/app/src/main/jni/d3es-multithread-master/neo/renderer/draw_gles3_multiview.cpp
++++ b/app/src/main/jni/d3es-multithread-master/neo/renderer/draw_gles3_multiview.cpp
+@@ -67,6 +67,63 @@ shaderProgram_t skyboxCubeShader;
+ shaderProgram_t reflectionCubeShader;
+ shaderProgram_t stencilShadowShader;
+ 
++#ifdef DOOM3_NATIVE_FRAME
++// The front end clips lights and portals in a symmetric center-eye view.
++// Map those rectangles to the union of the two eye images in the backend.
++static bool eyeScissors;
++static float rectScale[2][2], rectOffset[2][2];
++
++static void PrepareEyeViews(float *matrices) {
++	const viewDef_t *view = backEnd.viewDef;
++	frameProjection_t eyes[2];
++	eyeScissors = view->viewEntitys && !backEnd.glState.singleViewTarget &&
++		!view->isSubview && !view->superView && !view->renderView.bloomFXPass &&
++		Frame_BeginProjection(eyes);
++	if (!eyeScissors) return;
++
++	const float size[] = {float(view->viewport.x2 + 1 - view->viewport.x1),
++	                      float(view->viewport.y2 + 1 - view->viewport.y1)};
++	for (int eye = 0; eye < 2; ++eye) {
++		for (int axis = 0; axis < 2; ++axis) {
++			// Fold the two different off-axis projections into the eye rows
++			// before the shared projection. Preserve Z, W and depth hacks.
++			const float inv = 1.0f / view->projectionMatrix[axis * 5];
++			const float scale = eyes[eye].scale[axis] * inv;
++			const float offset = eyes[eye].offset[axis];
++			for (int col = 0; col < 4; ++col) {
++				float *v = matrices + eye * 16 + col * 4;
++				v[axis] = v[axis] * scale - v[2] * offset * inv;
++			}
++			rectScale[eye][axis] = scale;
++			rectOffset[eye][axis] = 0.5f * size[axis] * (1.0f + offset - scale);
++		}
++	}
++}
++
++static int EyeBound(int axis, int value, int limit, bool upper) {
++	const float a = value * rectScale[0][axis] + rectOffset[0][axis];
++	const float b = value * rectScale[1][axis] + rectOffset[1][axis];
++	const int edge = upper ? int(ceilf(fmaxf(a,b))) : int(floorf(fminf(a,b)));
++	return idMath::ClampInt(0, limit, edge);
++}
++#endif
++
++static void ApplySurfaceScissor() {
++	const idScreenRect &viewport = backEnd.viewDef->viewport;
++	const idScreenRect &rect = backEnd.currentScissor;
++	int x = rect.x1, y = rect.y1, right = rect.x2 + 1, top = rect.y2 + 1;
++#ifdef DOOM3_NATIVE_FRAME
++	if (eyeScissors) {
++		const int w = viewport.x2 + 1 - viewport.x1, h = viewport.y2 + 1 - viewport.y1;
++		x = EyeBound(0, x, w, false);
++		y = EyeBound(1, y, h, false);
++		right = EyeBound(0, right, w, true);
++		top = EyeBound(1, top, h, true);
++	}
++#endif
++	qglScissor(viewport.x1 + x, viewport.y1 + y, right - x, top - y);
++}
++
+ #define ORTHO_PROJECTION			0
+ #define NORMAL_PROJECTION			1
+ #define WEAPON_PROJECTION			2
+@@ -160,7 +217,13 @@ static void GL_ViewMatricesUniformBuffer(const float value[32]) {
+ 		return;
+ 	}
+ 
+-	memcpy((char*)viewMatrices, value, 32 * sizeof(float));
++#ifdef DOOM3_NATIVE_FRAME
++	float matrices[32];
++	memcpy(matrices, value, sizeof(matrices));
++	PrepareEyeViews(matrices);
++	value = matrices;
++#endif
++	memcpy(viewMatrices, value, 32 * sizeof(float));
+ 
+ 	glUnmapBuffer(GL_UNIFORM_BUFFER);
+ 	qglBindBuffer(GL_UNIFORM_BUFFER, 0);
+@@ -856,10 +919,7 @@ RB_GLSL_CreateSingleDrawInteractions(const drawSurf_t* surf, void (* DrawInterac
+ 		        ( backEnd.currentScissor.y2 + 1 - backEnd.currentScissor.y1 ) < 0.0f ) {
+ 			backEnd.currentScissor = backEnd.viewDef->scissor;
+ 		}
+-		qglScissor(backEnd.viewDef->viewport.x1 + backEnd.currentScissor.x1,
+-		           backEnd.viewDef->viewport.y1 + backEnd.currentScissor.y1,
+-		           backEnd.currentScissor.x2 + 1 - backEnd.currentScissor.x1,
+-		           backEnd.currentScissor.y2 + 1 - backEnd.currentScissor.y1);
++		ApplySurfaceScissor();
+ 	}
+ 
+ 	inter.surf = surf;
+@@ -1222,10 +1282,7 @@ void RB_GLSL_RenderDrawSurfChainWithFunction(const drawSurf_t* drawSurfs,
+ 			        ( backEnd.currentScissor.y2 + 1 - backEnd.currentScissor.y1 ) < 0.0f ) {
+ 				backEnd.currentScissor = backEnd.viewDef->scissor;
+ 			}
+-			qglScissor(backEnd.viewDef->viewport.x1 + backEnd.currentScissor.x1,
+-			           backEnd.viewDef->viewport.y1 + backEnd.currentScissor.y1,
+-			           backEnd.currentScissor.x2 + 1 - backEnd.currentScissor.x1,
+-			           backEnd.currentScissor.y2 + 1 - backEnd.currentScissor.y1);
++			ApplySurfaceScissor();
+ 
+ 		}
+ 
+@@ -1375,10 +1432,7 @@ void RB_GLSL_DrawInteractions(void) {
+ 				        ( backEnd.currentScissor.y2 + 1 - backEnd.currentScissor.y1 ) < 0.0f ) {
+ 					backEnd.currentScissor = backEnd.viewDef->scissor;
+ 				}
+-				qglScissor(backEnd.viewDef->viewport.x1 + backEnd.currentScissor.x1,
+-				           backEnd.viewDef->viewport.y1 + backEnd.currentScissor.y1,
+-				           backEnd.currentScissor.x2 + 1 - backEnd.currentScissor.x1,
+-				           backEnd.currentScissor.y2 + 1 - backEnd.currentScissor.y1);
++				ApplySurfaceScissor();
+ 			}
+ 
+ 			qglClear(GL_STENCIL_BUFFER_BIT);
+@@ -1938,10 +1992,7 @@ void RB_GLSL_FillDepthBuffer(drawSurf_t** drawSurfs, int numDrawSurfs) {
+ 			        ( backEnd.currentScissor.y2 + 1 - backEnd.currentScissor.y1 ) < 0.0f ) {
+ 				backEnd.currentScissor = backEnd.viewDef->scissor;
+ 			}
+-			qglScissor(backEnd.viewDef->viewport.x1 + backEnd.currentScissor.x1,
+-			           backEnd.viewDef->viewport.y1 + backEnd.currentScissor.y1,
+-			           backEnd.currentScissor.x2 + 1 - backEnd.currentScissor.x1,
+-			           backEnd.currentScissor.y2 + 1 - backEnd.currentScissor.y1);
++			ApplySurfaceScissor();
+ 		}
+ 
+ 		////////////////////
+@@ -2031,10 +2082,7 @@ void RB_GLSL_T_RenderShaderPasses(const drawSurf_t* surf, GLuint projection) {
+ 		        ( backEnd.currentScissor.y2 + 1 - backEnd.currentScissor.y1 ) < 0.0f ) {
+ 			backEnd.currentScissor = backEnd.viewDef->scissor;
+ 		}
+-		qglScissor(backEnd.viewDef->viewport.x1 + backEnd.currentScissor.x1,
+-		           backEnd.viewDef->viewport.y1 + backEnd.currentScissor.y1,
+-		           backEnd.currentScissor.x2 + 1 - backEnd.currentScissor.x1,
+-		           backEnd.currentScissor.y2 + 1 - backEnd.currentScissor.y1);
++		ApplySurfaceScissor();
+ 
+ 	}
+ 
+diff --git a/docs/STEAM_FRAME.md b/docs/STEAM_FRAME.md
+index 57aab60..811095e 100644
+--- a/docs/STEAM_FRAME.md
++++ b/docs/STEAM_FRAME.md
+@@ -41,7 +41,15 @@ I checked the camera in an instrumented build with `+map game/admin` at 2160 ×
+ 
+ The PDA, HUD and remote cameras draw to flat textures. I use single-view vertex shaders for those draws and keep the stereo shaders for the headset. To check the texture path on the Frame, draw a constant colour through the diffuse shader into a 64 × 64 RGBA8 texture, then sample it in a two-layer multiview draw. With the stereo shader on the first pass I got `GL_INVALID_OPERATION` and zero matching pixels. With the single-view pass all 4,096 pixels matched in each eye. I also checked the PDA tutorial in both eyes in the instrumented game.
+ 
+-I couldn't reproduce the intermittent black edge from the Mars City reception area in the automated turn and tilt test. The camera measurements don't establish whether that artifact is gone.
++### Edge coverage and snap turning
++
++The Frame gives each eye a different field of view. I keep a symmetric view for culling and use each eye's own projection for drawing and OpenXR submission. Light and surface clipping rectangles cover both eyes. The projection includes a 4% margin in tangent space and at least 2% around the visibility mask. The outer bounds stay stable until the mask changes.
++
++I measured coverage by clipping the OpenXR visibility outline to the submitted field of view in tangent space. The old projection covered 82.7% of the left outline's area and 79.9% of the right. The new projection covered 100% of both in the sampled views. This measures geometry. The headset compositor can still expose an edge during motion, and the automated test can't show what a person sees through the lenses.
++
++I also replayed a right turn with roll and a 54 cm dip at Mars City reception, capturing 120 stereo pairs. During the dip the right shoulder used to cut across the view. With `vr_crouchHideBody` enabled, the game now switches to hands only when physical ducking passes `vr_crouchTriggerDist`. It restores the body below 75% of that distance.
++
++Snap turning triggers at 55% horizontal stick travel when horizontal movement dominates. Returning to 30% rearms the same direction. The input waits for the next game tick. To check this on the Frame, I alternated 12 left and right pushes, holding each for nine display samples and centering for ten. I used 95% travel for the first eight pushes and 67% for the last four. The game applied five turns before the change and all twelve afterwards, six each way at 45°.
+ 
+ ## Resolution and frame rate
+ 
+diff --git a/native/frame_visibility.h b/native/frame_visibility.h
+index b096887..9d90f90 100644
+--- a/native/frame_visibility.h
++++ b/native/frame_visibility.h
+@@ -6,6 +6,13 @@
+ extern "C" {
+ #endif
+ 
++// Maps positive-forward tangent coordinates to normalized device coordinates.
++typedef struct {
++    float scale[2];
++    float offset[2];
++} frameProjection_t;
++
++bool Frame_BeginProjection(frameProjection_t eyes[2]);
+ bool Frame_HasVisibilityMask(void);
+ void Frame_InvalidateVisibilityMask(void);
+ 
