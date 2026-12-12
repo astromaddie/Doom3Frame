@@ -1,0 +1,54 @@
+From aba369b9ce8a193892e5bef3754f2a95aacf8373 Mon Sep 17 00:00:00 2001
+From: Madison <astromaddie@gmail.com>
+Date: Sat, 12 Dec 2026 10:00:27 +0900
+Subject: [PATCH] Bind Frame X to reload in both control layouts
+
+---
+ app/src/main/jni/Doom3Quest/VrFrameBindings.inc | 4 ++--
+ docs/STEAM_FRAME.md                             | 7 +++++--
+ 2 files changed, 7 insertions(+), 4 deletions(-)
+
+diff --git a/app/src/main/jni/Doom3Quest/VrFrameBindings.inc b/app/src/main/jni/Doom3Quest/VrFrameBindings.inc
+index 41858ad..29301c4 100644
+--- a/app/src/main/jni/Doom3Quest/VrFrameBindings.inc
++++ b/app/src/main/jni/Doom3Quest/VrFrameBindings.inc
+@@ -17,7 +17,7 @@ static struct {
+     {"previous_weapon", "Previous weapon", "/user/hand/left/input/bumper/click", UB_IMPULSE15},
+     {"next_weapon", "Next weapon", "/user/hand/right/input/bumper/click", UB_IMPULSE14},
+     {"flashlight", "Toggle flashlight", "/user/hand/left/input/dpad_up/click", UB_IMPULSE16},
+-    {"reload", "Reload weapon", "/user/hand/left/input/dpad_down/click", UB_IMPULSE13},
++    {"reload", "Reload weapon", "/user/hand/right/input/x/click", UB_IMPULSE13},
+     {"pistol", "Select pistol", "/user/hand/left/input/dpad_left/click", UB_IMPULSE2},
+     {"shotgun", "Select shotgun", "/user/hand/left/input/dpad_right/click", UB_IMPULSE3}
+ };
+@@ -77,7 +77,7 @@ static XrResult SuggestFrameBindings(XrInstance instance)
+         ActionSuggestedBinding(thumbstickRightClickAction, "/user/hand/right/input/thumbstick/click"),
+         ActionSuggestedBinding(buttonAAction, "/user/hand/right/input/a/click"),
+         ActionSuggestedBinding(buttonBAction, "/user/hand/right/input/b/click"),
+-        ActionSuggestedBinding(buttonXAction, "/user/hand/right/input/x/click"),
++        ActionSuggestedBinding(buttonXAction, "/user/hand/left/input/dpad_down/click"),
+         ActionSuggestedBinding(buttonYAction, "/user/hand/right/input/y/click"),
+         ActionSuggestedBinding(menuAction, "/user/hand/right/input/menu/click"),
+         ActionSuggestedBinding(handPoseLeftAction, "/user/hand/left/input/aim/pose"),
+diff --git a/docs/STEAM_FRAME.md b/docs/STEAM_FRAME.md
+index 3aea7e1..7e06eeb 100644
+--- a/docs/STEAM_FRAME.md
++++ b/docs/STEAM_FRAME.md
+@@ -16,12 +16,15 @@ I used the Khronos OpenXR 1.1.63 loader. Put the packaged directory on the Frame
+ 
+ ## Frame controls
+ 
+-The native build uses the Frame interaction profile. I kept the existing trigger, grip, face button and stick actions and added the following shortcuts. Weapon selection uses the base game's inventory.
++The native build uses the Frame interaction profile. Weapon shortcuts select weapons you've picked up.
+ 
+ | Control | In game |
+ | --- | --- |
+ | Left / right bumper | Previous / next weapon |
+-| Left D-pad up / down | Flashlight / reload |
++| X | Reload |
++| Y | In right-handed play, equip the Soul Cube or the expansion's Artifact once acquired. Press again to return to your previous weapon. In left-handed play, jump. |
++| Left D-pad up | Flashlight |
++| Left D-pad down | Open or close the PDA in right-handed play. Crouch in left-handed play. |
+ | Left D-pad left / right | Pistol / shotgun |
+ | Left View | Tap for the PDA, hold for one second to recenter the body. In a menu, press to go back. |
+ | Right Menu | Open the pause menu |
