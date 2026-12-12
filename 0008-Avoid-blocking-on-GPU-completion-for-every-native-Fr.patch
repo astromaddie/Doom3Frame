@@ -1,0 +1,62 @@
+From 4b38939280a8e35652e8a61328e41df8cf8843a1 Mon Sep 17 00:00:00 2001
+From: Madison <astromaddie@gmail.com>
+Date: Sat, 12 Dec 2026 10:32:33 +0900
+Subject: [PATCH] Avoid blocking on GPU completion for every native Frame
+ stereo image
+
+---
+ app/src/main/jni/Doom3Quest/VrFramebuffer.c |  9 ++++++++-
+ docs/STEAM_FRAME.md                         | 13 ++++++++++++-
+ 2 files changed, 20 insertions(+), 2 deletions(-)
+
+diff --git a/app/src/main/jni/Doom3Quest/VrFramebuffer.c b/app/src/main/jni/Doom3Quest/VrFramebuffer.c
+index 60864bf..1d53ce3 100644
+--- a/app/src/main/jni/Doom3Quest/VrFramebuffer.c
++++ b/app/src/main/jni/Doom3Quest/VrFramebuffer.c
+@@ -448,6 +448,10 @@ bool ovrFramebuffer_Create(
+ }
+ 
+ void ovrFramebuffer_Destroy(ovrFramebuffer* frameBuffer) {
++#ifdef DOOM3_NATIVE_FRAME
++	// Swapchain destruction requires all commands using its images to have completed.
++	glFinish();
++#endif
+ 	GL(glDeleteFramebuffers(frameBuffer->TextureSwapChainLength, frameBuffer->FrameBuffers));
+ 	OXR(xrDestroySwapchain(frameBuffer->ColorSwapChain.Handle));
+ 	free(frameBuffer->ColorSwapChainImage);
+@@ -495,7 +499,10 @@ void ovrFramebuffer_Acquire(ovrFramebuffer* frameBuffer) {
+ }
+ 
+ void ovrFramebuffer_Release(ovrFramebuffer* frameBuffer) {
+-#ifdef DOOM3_STEAM_FRAME
++#ifdef DOOM3_NATIVE_FRAME
++	// Submit the eye draws. SteamVR synchronizes access to the released image.
++	glFlush();
++#elif defined(DOOM3_STEAM_FRAME)
+ 	glFinish();
+ #endif
+ 	XrSwapchainImageReleaseInfo releaseInfo = {XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO, NULL};
+diff --git a/docs/STEAM_FRAME.md b/docs/STEAM_FRAME.md
+index 9cb1a44..b78022d 100644
+--- a/docs/STEAM_FRAME.md
++++ b/docs/STEAM_FRAME.md
+@@ -37,7 +37,18 @@ On December 12, 2026 I launched the native executable through Steam. I checked t
+ 
+ I set the Doom3Frame shortcut to 2160 × 2160 per eye and 120 Hz in SteamVR. The engine uses the recommended swapchain size at startup. Physics and scripts run on their own 60 Hz clock. Adjust the per-game resolution and refresh rate in SteamVR before starting the game.
+ 
+-I counted successful OpenXR stereo projection submissions against elapsed time on the Frame at the starting position of each map. Each sample lasted three seconds. The original 1728 × 1728 setting held 72 FPS after Mars City loaded. At 2160 × 2160, Mars City held 120 FPS after load. The later steady samples were about 60–65 FPS in Delta Labs Sector 1 and 73–82 FPS in Hell. These figures cover the map starts and exclude load time.
++The native renderer calls `glFlush` when it hands the stereo image to OpenXR. I moved the blocking `glFinish` to swapchain teardown so the CPU can work while the GPU finishes drawing.
++
++I compared the previous build (`836da89`) and the new one on the Frame at 2160 × 2160 per eye and 120 Hz. I launched each map through Steam with fresh test settings, counted successful OpenXR stereo submissions in three-second windows and skipped the first three windows after load. These are the averages from two longer runs per build at each spawn point. I measured 15 seconds per baseline run and 27 seconds per optimized run.
++
++| Steam launch options | Previous FPS | Optimized FPS |
++| --- | --- | --- |
++| `+map game/delta1` | 65.3, 68.8 | 120.0, 120.0 |
++| `+map game/hell1` | 79.3, 79.6 | 118.2, 117.3 |
++
++I checked both eye images and compared SteamVR's `vrcmd --stats` counters over the measurement windows. In Delta, SteamVR presented 6,523 frames across the two optimized runs with zero reprojections. In Hell, one three-second window in each run dipped to 104 and 99 FPS respectively. SteamVR counted 173 and 215 reprojected frames in those runs. The earlier Mars City check reached 72 FPS at 1728 × 1728 and 120 FPS at 2160 × 2160.
++
++I also sampled 18 seconds at two points deeper in the maps with the headset stationary. I appended `+wait 40 +god +setviewpos 3488 -424 216 180` to the Delta launch options and measured 120 FPS in the reactor room. In Hell I used `+wait 40 +god +setviewpos -2496 4864 -96 270`. With enemies active there, I measured 61.2 FPS on the previous build and 85.9 and 80.8 FPS on the optimized build. The slowest three-second window on the optimized build averaged 64.5 FPS. Enemy movement varied between runs.
+ 
+ SteamVR accepted 24 bindings on the Frame controller profile. I checked the six new gameplay actions for one impulse per press and checked the View tap, hold and menu behavior. For a tracking regression check, I interrupted view and controller tracking during map startup and sampled the player origin and the bounds of spawned entities for nonfinite values.
+ 
