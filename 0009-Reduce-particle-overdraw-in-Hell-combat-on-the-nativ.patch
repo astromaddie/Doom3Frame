@@ -1,0 +1,142 @@
+From 91b60fad065418e109a55acee8a31c666812c287 Mon Sep 17 00:00:00 2001
+From: Madison <astromaddie@gmail.com>
+Date: Sat, 12 Dec 2026 11:02:48 +0900
+Subject: [PATCH] Reduce particle overdraw in Hell combat on the native Frame
+
+---
+ .../neo/renderer/Model_prt.cpp                | 68 ++++++++++++++++++-
+ docs/STEAM_FRAME.md                           | 21 ++++++
+ 2 files changed, 88 insertions(+), 1 deletion(-)
+
+diff --git a/app/src/main/jni/d3es-multithread-master/neo/renderer/Model_prt.cpp b/app/src/main/jni/d3es-multithread-master/neo/renderer/Model_prt.cpp
+index b482bc3..b84eeba 100644
+--- a/app/src/main/jni/d3es-multithread-master/neo/renderer/Model_prt.cpp
++++ b/app/src/main/jni/d3es-multithread-master/neo/renderer/Model_prt.cpp
+@@ -62,6 +62,35 @@ void idRenderModelPrt::TouchData( void ) {
+ 	particleSystem = static_cast<const idDeclParticle *>( declManager->FindType( DECL_PARTICLE, name ) );
+ }
+ 
++#ifdef DOOM3_NATIVE_FRAME
++// Use the shared view for both eyes. Keep a core of smoke until the
++// viewer is inside the burst. Fade extra layers as they fill the view.
++static bool FrameFadeExplosionSmoke( const particleGen_t &g, idDrawVert *quad ) {
++	const idVec3 center = ( quad[0].xyz + quad[3].xyz ) * 0.5f;
++	const idVec3 world = g.renderEnt->origin + center * g.renderEnt->axis;
++	const float depth = ( world - g.renderView->vieworg ) * g.renderView->viewaxis[0];
++	const float radius = ( quad[1].xyz - quad[0].xyz ).Length() * 0.5f;
++	// Keep two of the twelve inner sprites and one of the five outer
++	// sprites closer to the viewer. Never choose by frame or by eye.
++	const float full = radius * ( g.index % 6 == 0 ? 0.75f : 1.6f );
++	if ( depth >= full ) {
++		return true;
++	}
++
++	const float start = full * 0.625f;
++	if ( depth <= start ) {
++		return false;
++	}
++	const float t = ( depth - start ) / ( full - start );
++	const float fade = t * t * ( 3.0f - 2.0f * t );
++	const byte alpha = (byte)( quad[0].color[3] * fade + 0.5f );
++	for ( int i = 0; i < 4; ++i ) {
++		quad[i].color[3] = alpha;
++	}
++	return alpha != 0;
++}
++#endif
++
+ /*
+ ====================
+ idRenderModelPrt::InstantiateDynamicModel
+@@ -155,6 +184,23 @@ idRenderModel *idRenderModelPrt::InstantiateDynamicModel( const struct renderEnt
+ 			R_AllocStaticTriSurfPlanes( surf->geometry, 6 * count );
+ 		}
+ 
++#ifdef DOOM3_NATIVE_FRAME
++		// Retain the original spawn times and random sequence. Sample the
++		// overlapping horizontal layers at regular intervals in their cycle.
++		const char *effect = particleSystem->GetName();
++		const char *material = stage->material->GetName();
++		const bool clouds = stage->orientation == POR_Z && stage->totalParticles == 40 &&
++				!idStr::Icmp( effect, "hellcloud_smoke" ) &&
++				!idStr::Icmp( material, "textures/particles/barrelpoof" );
++		const bool flames = stage->orientation == POR_Z && stage->totalParticles == 30 &&
++				!idStr::Icmp( effect, "hell1_fire" ) &&
++				!idStr::Icmp( material, "textures/particles/pfiresmall2" );
++		const bool smoke = stage->orientation == POR_VIEW &&
++				( stage->totalParticles == 12 || stage->totalParticles == 5 ) &&
++				!idStr::Icmp( material, "textures/particles/barrelpoof" ) &&
++				( !idStr::Icmp( effect, "hellknight_explosion" ) || !idStr::Icmp( effect, "imp_explosion" ) );
++#endif
++
+ 		int numVerts = 0;
+ 		idDrawVert *verts = surf->geometry->verts;
+ 
+@@ -164,6 +210,11 @@ idRenderModel *idRenderModelPrt::InstantiateDynamicModel( const struct renderEnt
+ 			// bump the random
+ 			steppingRandom.RandomInt();
+ 			steppingRandom2.RandomInt();
++#ifdef DOOM3_NATIVE_FRAME
++			if ( ( clouds && index % 4 ) || ( flames && index % 2 ) ) {
++				continue;
++			}
++#endif
+ 
+ 			// calculate local age for this index
+ 			int	bunchOffset = stage->particleLife * 1000 * stage->spawnBunching * index / stage->totalParticles;
+@@ -210,7 +261,22 @@ idRenderModel *idRenderModelPrt::InstantiateDynamicModel( const struct renderEnt
+ 			g.age = g.frac * stage->particleLife;
+ 
+ 			// if the particle doesn't get drawn because it is faded out or beyond a kill region, don't increment the verts
+-			numVerts += stage->CreateParticle( &g, verts + numVerts );
++			idDrawVert *particle = verts + numVerts;
++			const int added = stage->CreateParticle( &g, particle );
++#ifdef DOOM3_NATIVE_FRAME
++			if ( smoke && added == 4 && !FrameFadeExplosionSmoke( g, particle ) ) {
++				continue;
++			}
++			if ( flames ) {
++				// These layers blend additively. Compensate for the lower density.
++				for ( int v = 0; v < added; ++v ) {
++					for ( int c = 0; c < 3; ++c ) {
++						particle[v].color[c] = Min( 255, particle[v].color[c] * 2 );
++					}
++				}
++			}
++#endif
++			numVerts += added;
+ 		}
+ 
+ 		// numVerts must be a multiple of 4
+diff --git a/docs/STEAM_FRAME.md b/docs/STEAM_FRAME.md
+index b78022d..6523325 100644
+--- a/docs/STEAM_FRAME.md
++++ b/docs/STEAM_FRAME.md
+@@ -52,6 +52,27 @@ I also sampled 18 seconds at two points deeper in the maps with the headset stat
+ 
+ SteamVR accepted 24 bindings on the Frame controller profile. I checked the six new gameplay actions for one impulse per press and checked the View tap, hold and menu behavior. For a tracking regression check, I interrupted view and controller tracking during map startup and sampled the player origin and the bounds of spawned entities for nonfinite values.
+ 
++### Hell combat
++
++I counted GPU samples per draw in a separate profiling run. One batch of explosion smoke covered 83,980,800 samples, the equivalent of drawing both eyes nine times. On the native Frame build I fade overlapping Imp and Hell Knight smoke as it fills the view. Both eyes use the same fade. Up close, the smoke looks thinner.
++
++I kept 10 of the 40 cloud layers and 15 of the 30 layers in the large fire effect. I doubled the additive colour on the remaining fire layers to keep the glow close to the original. The surviving particles keep their original timing and random sequence.
++
++I ran the same encounter through Steam at 2160 × 2160 per eye and 120 Hz with fresh settings and a stationary headset. I used these launch options.
++
++```text
+++map game/hell1 +wait 40 +god +setviewpos -2496 4864 -96 270 +wait 10 +echo ROOM_CHECK +getviewpos
++```
++
++I skipped three 3-second windows after `ROOM_CHECK`, then counted successful OpenXR stereo submissions for six more windows. I took the difference between SteamVR's `vrcmd --stats` counters at the start and end of each measurement. The enemies moved differently on each run.
++
++| Native build | FPS per run | Mean FPS | Slowest 3 seconds | Reprojected / presented |
++| --- | --- | --- | --- | --- |
++| `4b38939` | 83.7, 80.8, 74.6, 81.5 | 80.2 | 68.8 | 4,919 / 8,710 (56.5%) |
++| Particle changes | 110.0, 110.9, 100.7 | 107.2 | 95.6 | 2,134 / 6,541 (32.6%) |
++
++I checked both eye images during combat. The targets for this check are higher average and worst-window FPS with less reprojection at the same resolution. The fight still dips below 120 FPS.
++
+ ## Lepton build
+ 
+ Doom3Frame runs Doom3Quest's ARM64 OpenXR and GLES renderer in Lepton. The APK has its own package ID, `com.drbeef.doom3quest.frame`.
