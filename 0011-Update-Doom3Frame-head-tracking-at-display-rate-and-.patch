@@ -1,0 +1,306 @@
+From b52f8b5c583794630ff58908e01f51828b37ae0a Mon Sep 17 00:00:00 2001
+From: Madison <astromaddie@gmail.com>
+Date: Sat, 12 Dec 2026 14:19:01 +0900
+Subject: [PATCH] Update Doom3Frame head tracking at display rate and render
+ offscreen views with single-view shaders
+
+---
+ .../neo/game/Player.cpp                       | 12 ++++++
+ .../d3es-multithread-master/neo/game/Player.h |  6 +++
+ .../neo/game/PlayerView.cpp                   | 13 ++++++
+ .../d3es-multithread-master/neo/game/Vr.cpp   | 20 +++++++++
+ .../jni/d3es-multithread-master/neo/game/Vr.h |  3 ++
+ .../neo/renderer/draw_gles3_multiview.cpp     | 41 +++++++++++++++++++
+ .../neo/renderer/framebuffer.cpp              |  6 +++
+ .../neo/renderer/tr_local.h                   |  9 ++++
+ .../neo/renderer/tr_render.cpp                | 13 ++++++
+ docs/STEAM_FRAME.md                           | 10 +++++
+ 10 files changed, 133 insertions(+)
+
+diff --git a/app/src/main/jni/d3es-multithread-master/neo/game/Player.cpp b/app/src/main/jni/d3es-multithread-master/neo/game/Player.cpp
+index b79f12a..fc7c7ee 100644
+--- a/app/src/main/jni/d3es-multithread-master/neo/game/Player.cpp
++++ b/app/src/main/jni/d3es-multithread-master/neo/game/Player.cpp
+@@ -12914,6 +12914,10 @@ void idPlayer::Think( void ) {
+ 		}
+ 		else
+ 		{
++#ifdef DOOM3_NATIVE_FRAME
++			// Undo third-person visibility when the eyes return inside the head.
++			headRenderEnt->suppressSurfaceInViewID = entityNumber + 1;
++#endif
+ 			headRenderEnt->allowSurfaceInViewID = 0; // GB show the head in mirrors.
+ 		}
+ 	}
+@@ -15695,6 +15699,9 @@ create the renderView for the current tic
+ ==================
+ */
+ void idPlayer::CalculateRenderView( void ) {
++#ifdef DOOM3_NATIVE_FRAME
++	trackedView = false;
++#endif
+ 	// Koz add headtracking
+ 	static idAngles hmdAngles( 0.0, 0.0, 0.0 );
+ 	static idVec3 headPositionDelta = vec3_zero;
+@@ -15878,6 +15885,11 @@ void idPlayer::CalculateRenderView( void ) {
+ 
+ 			angles.Normalize180();
+ 
++#ifdef DOOM3_NATIVE_FRAME
++			trackedView = !commonVr->thirdPersonMovement && !pm_thirdPerson.GetBool();
++			viewTrackingAxis = hmdAngles.ToMat3();
++			viewTrackingPosition = absolutePosition;
++#endif
+ 			commonVr->lastHMDYaw = hmdAngles.yaw;
+ 			commonVr->lastHMDPitch = hmdAngles.pitch;
+ 			commonVr->lastHMDRoll = hmdAngles.roll;
+diff --git a/app/src/main/jni/d3es-multithread-master/neo/game/Player.h b/app/src/main/jni/d3es-multithread-master/neo/game/Player.h
+index 68045af..002d480 100644
+--- a/app/src/main/jni/d3es-multithread-master/neo/game/Player.h
++++ b/app/src/main/jni/d3es-multithread-master/neo/game/Player.h
+@@ -447,6 +447,12 @@ public:
+     usercmd_t				oldCmd;
+     usercmd_t				usercmd;
+ 
++#ifdef DOOM3_NATIVE_FRAME
++	// Tracking sample used to construct renderView at the last simulation tick.
++	bool					trackedView = false;
++	idMat3					viewTrackingAxis;
++	idVec3					viewTrackingPosition;
++#endif
+ 	class idPlayerView		playerView;			// handles damage kicks and effects
+ 
+     idPlayerHand hands[2];
+diff --git a/app/src/main/jni/d3es-multithread-master/neo/game/PlayerView.cpp b/app/src/main/jni/d3es-multithread-master/neo/game/PlayerView.cpp
+index a79844a..1a96ab3 100644
+--- a/app/src/main/jni/d3es-multithread-master/neo/game/PlayerView.cpp
++++ b/app/src/main/jni/d3es-multithread-master/neo/game/PlayerView.cpp
+@@ -510,6 +510,19 @@ void idPlayerView::SingleView( idUserInterface *hud, renderView_t *view ) {
+ 
+ 	renderSystem->DirectFrameBufferEnd();
+ 
++#ifdef DOOM3_NATIVE_FRAME
++	// The display can refresh between game ticks. Rebase the latest OpenXR
++	// sample on the simulated camera without feeding it back into physics.
++	renderView_t displayView;
++	if ( player->trackedView && game->isVR && !commonVr->leanBlank ) {
++		const idMat3 trackingToWorld = player->viewTrackingAxis.Transpose() * view->viewaxis;
++		displayView = *view;
++		displayView.viewaxis = commonVr->poseHmdAngles.ToMat3() * trackingToWorld;
++		displayView.vieworg += ( commonVr->poseHmdAbsolutePosition - player->viewTrackingPosition ) * trackingToWorld;
++		view = &displayView;
++	}
++#endif
++
+     // place the sound origin for the player
+     gameSoundWorld->PlaceListener( view->vieworg, view->viewaxis, player->entityNumber + 1, gameLocal.slow.time, hud ? hud->State().GetString( "location" ) : "Undefined" );
+ 
+diff --git a/app/src/main/jni/d3es-multithread-master/neo/game/Vr.cpp b/app/src/main/jni/d3es-multithread-master/neo/game/Vr.cpp
+index aa3cf8f..2a60b41 100644
+--- a/app/src/main/jni/d3es-multithread-master/neo/game/Vr.cpp
++++ b/app/src/main/jni/d3es-multithread-master/neo/game/Vr.cpp
+@@ -853,6 +853,10 @@ void iVr::HMDResetTrackingOriginOffset( void )
+ 
+     common->Printf( "HMDResetTrackingOriginOffset called\n " );
+ 
++#ifdef DOOM3_NATIVE_FRAME
++    movementFrame = -1;
++    remainingMoveHmdBodyPositionDelta.Zero();
++#endif
+     HMDGetOrientation( rot, head, body, absPos, true );
+ 
+     common->Printf( "New Yaw offset = %f\n", commonVr->trackingOriginYawOffset );
+@@ -1115,8 +1119,24 @@ iVr::FrameStart
+ */
+ void iVr::FrameStart( void )
+ {
++#ifdef DOOM3_NATIVE_FRAME
++    // Common::Frame and RunFrame can deliver the same tracking sample.
++    // Keep the recentered angles and count the motion only once.
++    if ( lastFrame == common->GetFrameNumber() ) return;
++#endif
+     //common->Printf( "Framestart called from frame %d\n", idLib::frameNumber );
+     HMDGetOrientation( poseHmdAngles, poseHmdHeadPositionDelta, poseHmdBodyPositionDelta, poseHmdAbsolutePosition, false );
++#ifdef DOOM3_NATIVE_FRAME
++    // MovePlayer consumes horizontal neck motion once per simulation tick.
++    // Vertical displacement is an absolute offset from the tracking origin.
++    if ( movementFrame == gameLocal.framenum ) {
++        remainingMoveHmdBodyPositionDelta.x += poseHmdBodyPositionDelta.x;
++        remainingMoveHmdBodyPositionDelta.y += poseHmdBodyPositionDelta.y;
++        remainingMoveHmdBodyPositionDelta.z = poseHmdBodyPositionDelta.z;
++        return;
++    }
++    movementFrame = gameLocal.framenum;
++#endif
+     remainingMoveHmdBodyPositionDelta = poseHmdBodyPositionDelta;
+     return;
+ }
+diff --git a/app/src/main/jni/d3es-multithread-master/neo/game/Vr.h b/app/src/main/jni/d3es-multithread-master/neo/game/Vr.h
+index a73b13f..53527c0 100644
+--- a/app/src/main/jni/d3es-multithread-master/neo/game/Vr.h
++++ b/app/src/main/jni/d3es-multithread-master/neo/game/Vr.h
+@@ -364,6 +364,9 @@ public:
+     idAngles			poseHmdAngles;
+     idVec3				poseHmdHeadPositionDelta;
+     idVec3				poseHmdBodyPositionDelta;
++#ifdef DOOM3_NATIVE_FRAME
++    int                 movementFrame = -1;
++#endif
+     idVec3				remainingMoveHmdBodyPositionDelta;
+     idVec3				poseHmdAbsolutePosition;
+     float					userDuckingAmount; // how many game units the user has physically ducked in real life from their calibrated position
+diff --git a/app/src/main/jni/d3es-multithread-master/neo/renderer/draw_gles3_multiview.cpp b/app/src/main/jni/d3es-multithread-master/neo/renderer/draw_gles3_multiview.cpp
+index b529597..fba0bbf 100644
+--- a/app/src/main/jni/d3es-multithread-master/neo/renderer/draw_gles3_multiview.cpp
++++ b/app/src/main/jni/d3es-multithread-master/neo/renderer/draw_gles3_multiview.cpp
+@@ -90,6 +90,11 @@ GL_UseProgram
+ ====================
+ */
+ void GL_UseProgram(shaderProgram_t* program) {
++#ifdef DOOM3_NATIVE_FRAME
++	if ( program && backEnd.glState.singleViewTarget && program->singleView ) {
++		program = program->singleView;
++	}
++#endif
+ 	if ( backEnd.glState.currentProgram == program ) {
+ 		return;
+ 	}
+@@ -630,6 +635,42 @@ void main() { color = vec4(0.0, 0.0, 0.0, 1.0); }
+ 		RB_GLSL_GetUniformLocations(&stencilShadowShader);
+ 	}
+ 
++#ifdef DOOM3_NATIVE_FRAME
++	// A two-view program cannot draw to a normal 2D attachment. Keep the
++	// same uniform block layout and fragment shader, using only matrix 0.
++	static struct {
++		shaderProgram_t *stereo;
++		const char *source;
++		shaderProgram_t mono;
++	} variants[] = {
++		{ &interactionShader, interactionShaderVP, {} },
++		{ &interactionPhongShader, interactionPhongShaderVP, {} },
++		{ &diffuseMapShader, diffuseMapShaderVP, {} },
++		{ &skyboxCubeShader, skyboxCubeShaderVP, {} },
++		{ &reflectionCubeShader, reflectionCubeShaderVP, {} },
++		{ &diffuseCubeShader, diffuseCubeShaderVP, {} },
++		{ &zfillShader, zfillShaderVP, {} },
++		{ &zfillClipShader, zfillClipShaderVP, {} },
++		{ &fogShader, fogShaderVP, {} },
++		{ &blendLightShader, blendLightShaderVP, {} },
++		{ &stencilShadowShader, stencilShadowShaderVP, {} },
++	};
++	for ( auto &variant : variants ) {
++		shaderProgram_t &mono = variant.mono;
++		if ( mono.program && glIsProgram(mono.program) ) {
++			glDeleteProgram(mono.program);
++			glDeleteShader(mono.vertexShader);
++		}
++		idStr source( variant.source );
++		source.Replace("layout(num_views=NUM_VIEWS) in;", "");
++		source.Replace("gl_ViewID_OVR", "0u");
++		mono.fragmentShader = variant.stereo->fragmentShader;
++		R_LoadGLSLShader(source.c_str(), &mono, GL_VERTEX_SHADER);
++		if ( !R_LinkGLSLShader(&mono, "singleView") ) return false;
++		RB_GLSL_GetUniformLocations(&mono);
++		variant.stereo->singleView = &mono;
++	}
++#endif
+ 	return true;
+ }
+ 
+diff --git a/app/src/main/jni/d3es-multithread-master/neo/renderer/framebuffer.cpp b/app/src/main/jni/d3es-multithread-master/neo/renderer/framebuffer.cpp
+index 8f7bff0..f47455c 100644
+--- a/app/src/main/jni/d3es-multithread-master/neo/renderer/framebuffer.cpp
++++ b/app/src/main/jni/d3es-multithread-master/neo/renderer/framebuffer.cpp
+@@ -43,6 +43,12 @@ void R_InitFrameBuffer()
+     }
+ }
+ 
++#ifdef DOOM3_NATIVE_FRAME
++bool R_InDirectFrameBuffer() {
++	return currentFramebufferIndex > 0;
++}
++#endif
++
+ void R_FrameBufferStart()
+ {
+ 	if (currentFramebufferIndex == 0) {
+diff --git a/app/src/main/jni/d3es-multithread-master/neo/renderer/tr_local.h b/app/src/main/jni/d3es-multithread-master/neo/renderer/tr_local.h
+index c3081d5..c41e131 100644
+--- a/app/src/main/jni/d3es-multithread-master/neo/renderer/tr_local.h
++++ b/app/src/main/jni/d3es-multithread-master/neo/renderer/tr_local.h
+@@ -616,6 +616,9 @@ typedef struct {
+ 	bool		forceGlState;		// the next GL_State will ignore glStateBits and set everything
+ 	int     currentTexture;
+ 
++#ifdef DOOM3_NATIVE_FRAME
++	bool			singleViewTarget;
++#endif
+ 	shaderProgram_s	*currentProgram;
+ } glstate_t;
+ 
+@@ -1221,6 +1224,9 @@ void R_CreateLightDefFogPortals( idRenderLightLocal *ldef );
+ 
+ // Framebuffer stuff
+ void R_InitFrameBuffer();
++#ifdef DOOM3_NATIVE_FRAME
++bool R_InDirectFrameBuffer();
++#endif
+ void R_FrameBufferStart();
+ void R_FrameBufferEnd();
+ 
+@@ -1265,6 +1271,9 @@ DRAW_GLSL
+ */
+ 
+ typedef struct shaderProgram_s {
++#ifdef DOOM3_NATIVE_FRAME
++	shaderProgram_s *singleView;
++#endif
+ 	GLuint		program;
+ 
+ 	GLuint		vertexShader;
+diff --git a/app/src/main/jni/d3es-multithread-master/neo/renderer/tr_render.cpp b/app/src/main/jni/d3es-multithread-master/neo/renderer/tr_render.cpp
+index 02b0226..e6c921a 100644
+--- a/app/src/main/jni/d3es-multithread-master/neo/renderer/tr_render.cpp
++++ b/app/src/main/jni/d3es-multithread-master/neo/renderer/tr_render.cpp
+@@ -361,6 +361,19 @@ void RB_DrawView( const void *data ) {
+ 
+ 	backEnd.pc.c_surfaces += backEnd.viewDef->numDrawSurfs;
+ 
++#ifdef DOOM3_NATIVE_FRAME
++	// Offscreen images (PDA, HUD, cameras) and the startup console are
++	// single-view. The OpenXR swapchain is multiview, including its menus.
++	backEnd.glState.singleViewTarget = R_InDirectFrameBuffer();
++	if ( !backEnd.glState.singleViewTarget && !backEnd.viewDef->viewEntitys ) {
++		GLint target;
++		glGetIntegerv(GL_FRAMEBUFFER_BINDING, &target);
++		backEnd.glState.singleViewTarget = target == 0;
++	}
++#endif
+ 	// render the scene, jumping to the hardware specific interaction renderers
+ 	RB_RenderView();
++#ifdef DOOM3_NATIVE_FRAME
++	backEnd.glState.singleViewTarget = false;
++#endif
+ }
+diff --git a/docs/STEAM_FRAME.md b/docs/STEAM_FRAME.md
+index 1e82377..57aab60 100644
+--- a/docs/STEAM_FRAME.md
++++ b/docs/STEAM_FRAME.md
+@@ -33,6 +33,16 @@ The native build uses the Frame interaction profile. Weapon shortcuts select wea
+ 
+ On December 12, 2026 I launched the native executable through Steam. I checked the Mars City landing pad in both eye images. SteamVR accepted both 1728 × 1728 projection views and the engine spawned 1,969 entities from the Steam installation. I also launched the same shortcut with empty launch options and checked that the native process obtained OpenXR focus.
+ 
++### Head tracking and PDA
++
++I keep the simulation at 60 Hz and update the camera from the current OpenXR pose on each display frame. Movement between ticks is counted once, even when both the engine and the game submit the same tracking sample. The camera update uses a copy of the last simulated view.
++
++I checked the camera in an instrumented build with `+map game/admin` at 2160 × 2160 per eye and 120 Hz. I set the eye spacing to 65 mm, yaw to `1.25 sin(n / 100)` radians and roll to `0.38 sin(n / 50)` radians, where n counts OpenXR samples. I compared the main view in `RB_DrawView` with the projection pose at submission. Across 400 frames, repeated view angles fell from 199 to zero. The largest roll error fell from 0.82° to below 0.0001°.
++
++The PDA, HUD and remote cameras draw to flat textures. I use single-view vertex shaders for those draws and keep the stereo shaders for the headset. To check the texture path on the Frame, draw a constant colour through the diffuse shader into a 64 × 64 RGBA8 texture, then sample it in a two-layer multiview draw. With the stereo shader on the first pass I got `GL_INVALID_OPERATION` and zero matching pixels. With the single-view pass all 4,096 pixels matched in each eye. I also checked the PDA tutorial in both eyes in the instrumented game.
++
++I couldn't reproduce the intermittent black edge from the Mars City reception area in the automated turn and tilt test. The camera measurements don't establish whether that artifact is gone.
++
+ ## Resolution and frame rate
+ 
+ I set the Doom3Frame shortcut to 2160 × 2160 per eye and 120 Hz in SteamVR. The engine uses the recommended swapchain size at startup. Physics and scripts run on their own 60 Hz clock. Adjust the per-game resolution and refresh rate in SteamVR before starting the game.
