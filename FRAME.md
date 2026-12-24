@@ -32,6 +32,8 @@ The native build uses the Frame interaction profile. Weapon shortcuts select wea
 
 ## Saves from the Steam game
 
+This is newer than the v0.1.0 download, so for now you need to build it yourself. I tested it on a PC with the demo's data.
+
 Saves from the original Doom 3 show up in the normal load menu with "Steam:" before their names. `launch.py` looks for them before the game starts, in every Steam library that has the original. A save comes in once. If you delete the copy here it stays deleted until you save over it in the original, and then the new one comes in. A copy you have saved over here is never replaced. The original's folder is only read, and saves made here never go back to it. Steam downloads your cloud saves when it installs or starts the original, so do one of those first if they're missing.
 
 To turn this off, set Copy Steam Saves to No on the VR options page. It applies from the next start.

@@ -12,7 +12,7 @@ bash install-doom3frame.sh
 
 The installer downloads the pinned Doom3Quest source and checks the VR support files before building pak399.pk4 locally. The commercial archives stay in Steam. Launch **Doom3Frame** from your library. Tap View for the PDA or hold it for a second to recenter. Use Menu to pause and X to reload.
 
-I tested the transition to Mars City, tracked views and a combat scene in Hell. Frame delivery varies with the scene. The [native notes](FRAME.md) include the frame timings, controls and snap turn changes. Saves and settings go in `~/.local/share/Doom3Frame`. Saves from the original show up in the load menu with "Steam:" before their names, see [the notes](FRAME.md#saves-from-the-steam-game).
+I tested the transition to Mars City, tracked views and a combat scene in Hell. Frame delivery varies with the scene. The [native notes](FRAME.md) include the frame timings, controls and snap turn changes. Saves and settings go in `~/.local/share/Doom3Frame`. In the source, but not yet in the v0.1.0 download, saves from the original show up in the load menu with "Steam:" before their names, see [the notes](FRAME.md#saves-from-the-steam-game).
 
 The installer uses Python 3.11 or newer. It adds a VR shortcut to each local Steam profile and backs up changed files beside the originals. Start Steam again after installation. Use `--check` to verify the extracted ZIP or `--no-shortcut` to add the printed path and compatibility tool yourself. For an offline install, pass `--source /path/to/archive.tar.gz` with the [pinned source archive](https://codeload.github.com/Team-Beef-Studios/Doom3Quest/tar.gz/cfb5a20779e4229a375c83e4821a108e1f3c836f).
 
