@@ -77,14 +77,19 @@ def support(args, stage):
                     break
         require(not expected, f"Source archive lacks {len(expected)} support files")
         from zipfile import ZipFile, ZIP_DEFLATED
+        sys.path.insert(0, str(ROOT / "package"))
+        from steam_saves import with_saves_row
         main = root / "app/src/main"
         base = stage / "vr-support/base"
         base.mkdir(parents=True)
         pk4 = main / "pk4/pak399"
         with ZipFile(base / "pak399.pk4", "w", ZIP_DEFLATED) as mod:
             for path in sorted(pk4.rglob("*")):
-                if path.is_file():
-                    mod.write(path, path.relative_to(pk4))
+                name = path.relative_to(pk4).as_posix()
+                if name == "guis/vr_options.gui":
+                    mod.writestr(name, with_saves_row(path.read_bytes()))
+                elif path.is_file():
+                    mod.write(path, name)
         for cfg in (main / "assets").glob("quest?_default.cfg"):
             shutil.copy2(cfg, base / cfg.name)
 

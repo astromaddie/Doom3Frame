@@ -1,0 +1,2338 @@
+From 7dd7f7f3b7cedb67ec0bf24bc63dac4c7e0161ea Mon Sep 17 00:00:00 2001
+From: Madison <astromaddie@gmail.com>
+Date: Thu, 24 Dec 2026 14:34:02 +0900
+Subject: [PATCH] Bring in saves from the original Doom 3
+
+Saves from the Steam game now show up in the load menu with "Steam:" before
+their names. The launcher copies new and changed ones at start and only reads
+the original's folders. A copy that's been deleted or saved over here is left
+alone. "Copy Steam Saves" in the VR options turns it off.
+
+The game reads saves from 1.3.1 as they are: the level, monsters, scripts and
+events come back where they were. The original's player and weapons don't match
+ours, so the player is made anew in the same place with the same health, armor,
+items and PDAs. Script variables, functions and threads are matched by name
+against the original scripts. If those don't fit the save, the level starts
+over with what the player carried, and his weapons now keep their right
+numbers there.
+
+Also wait for the render thread before a level is taken down, so a load during
+play can't free what's still being drawn.
+---
+ .../neo/framework/Common.cpp                  |   4 +
+ .../neo/framework/FileSystem.cpp              |  51 ++
+ .../neo/framework/FileSystem.h                |   3 +
+ .../neo/framework/Session.cpp                 |  20 +-
+ .../neo/game/AFEntity.cpp                     |   4 +-
+ .../neo/game/Actor.cpp                        |  27 +-
+ .../d3es-multithread-master/neo/game/Actor.h  |   1 +
+ .../neo/game/Game_local.cpp                   |  63 +-
+ .../neo/game/Game_local.h                     |   2 +
+ .../neo/game/Player.cpp                       | 470 ++++++++++++++-
+ .../d3es-multithread-master/neo/game/Player.h |   3 +
+ .../neo/game/Weapon.cpp                       |   4 +
+ .../neo/game/anim/Anim_Blend.cpp              |  15 +-
+ .../neo/game/gamesys/Event.cpp                |   7 +-
+ .../neo/game/gamesys/SaveGame.cpp             |  42 ++
+ .../neo/game/gamesys/SaveGame.h               |   1 +
+ .../neo/game/physics/Physics_Player.cpp       |  19 +
+ .../neo/game/physics/Physics_Player.h         |   3 +
+ .../neo/game/script/Script_Interpreter.cpp    |   6 +
+ .../neo/game/script/Script_Interpreter.h      |   1 +
+ .../neo/game/script/Script_Program.cpp        |  10 +
+ .../neo/game/script/Script_Program.h          |   6 +
+ .../neo/game/script/Script_Retail.cpp         | 561 ++++++++++++++++++
+ .../neo/game/script/Script_Retail.h           |  66 +++
+ .../neo/mobile/Android_game.mk                |   1 +
+ .../neo/renderer/RenderSystem.cpp             |   7 +
+ docs/STEAM_FRAME.md                           |  12 +
+ native/launch.py                              |  18 +-
+ native/package.py                             |  10 +-
+ native/steam_saves.py                         | 289 +++++++++
+ 30 files changed, 1706 insertions(+), 20 deletions(-)
+ create mode 100644 app/src/main/jni/d3es-multithread-master/neo/game/script/Script_Retail.cpp
+ create mode 100644 app/src/main/jni/d3es-multithread-master/neo/game/script/Script_Retail.h
+ create mode 100644 native/steam_saves.py
+
+diff --git a/app/src/main/jni/d3es-multithread-master/neo/framework/Common.cpp b/app/src/main/jni/d3es-multithread-master/neo/framework/Common.cpp
+index 33bac94..2e288ab 100644
+--- a/app/src/main/jni/d3es-multithread-master/neo/framework/Common.cpp
++++ b/app/src/main/jni/d3es-multithread-master/neo/framework/Common.cpp
+@@ -83,6 +83,10 @@ idCVar vr_refresh( "vr_refresh", "60", CVAR_INTEGER | CVAR_ARCHIVE, "Refresh rat
+ idCVar vr_supersampling( "vr_supersampling", "-1.0", CVAR_FLOAT | CVAR_ARCHIVE, "Supersampling" );
+ idCVar vr_msaa( "vr_msaa",  "1", CVAR_FLOAT | CVAR_ARCHIVE, "MSAA" );
+ idCVar vr_muteFootsteps( "vr_muteFootsteps",  "0", CVAR_BOOL | CVAR_ARCHIVE, "Mute player footsteps" );
++#ifdef DOOM3_NATIVE_FRAME
++// Read by native/steam_saves.py from the settings file before the game starts
++idCVar vr_steamSaves( "vr_steamSaves", "1", CVAR_BOOL | CVAR_ARCHIVE, "Copy new saves from the original game at the start" );
++#endif
+ idCVar vr_timescale( "vr_timescale",  "1", CVAR_FLOAT, "Current slow motion timescale" );
+ 
+ idCVar com_version( "si_version", version.string, CVAR_SYSTEM|CVAR_ROM|CVAR_SERVERINFO, "engine version" );
+diff --git a/app/src/main/jni/d3es-multithread-master/neo/framework/FileSystem.cpp b/app/src/main/jni/d3es-multithread-master/neo/framework/FileSystem.cpp
+index 24a55c0..e214422 100644
+--- a/app/src/main/jni/d3es-multithread-master/neo/framework/FileSystem.cpp
++++ b/app/src/main/jni/d3es-multithread-master/neo/framework/FileSystem.cpp
+@@ -424,6 +424,11 @@ private:
+ 	bool					backgroundThread_exit;
+ 
+ 	idList<pack_t *>		serverPaks;
++	virtual void			SetOriginalPaksOnly( bool only ) { originalPaksOnly = only; }
++
++	bool					SavesOfOriginal( const directory_t *dir, const char *relativePath ) const;
++
++	bool					originalPaksOnly;		// see SetOriginalPaksOnly
+ 	bool					loadedFileFromDir;		// set to true once a file was loaded from a directory - can't switch to pure anymore
+ 	idList<int>				restartChecksums;		// used during a restart to set things in right order
+ 	idList<int>				addonChecksums;			// list of checksums that should go to the search list directly ( for restarts )
+@@ -503,6 +508,7 @@ idFileSystemLocal::idFileSystemLocal( void ) {
+ 	dir_cache_count = 0;
+ 	d3xp = 0;
+ 	loadedFileFromDir = false;
++	originalPaksOnly = false;
+ 	memset( &backgroundThread, 0, sizeof( backgroundThread ) );
+ 	backgroundThread_exit = false;
+ 	addonPaks = NULL;
+@@ -1494,6 +1500,10 @@ int idFileSystemLocal::GetFileList( const char *relativePath, const idStrList &e
+ 	// search through the path, one element at a time, adding to list
+ 	for( search = searchPaths; search != NULL; search = search->next ) {
+ 		if ( search->dir ) {
++			if ( SavesOfOriginal( search->dir, relativePath ) ) {
++				continue;
++			}
++
+ 			if(gamedir && strlen(gamedir)) {
+ 				if(search->dir->gamedir != gamedir) {
+ 					continue;
+@@ -2973,6 +2983,40 @@ idFile_InZip * idFileSystemLocal::ReadFileFromZip( pack_t *pak, fileInPack_t *pa
+ 	return file;
+ }
+ 
++/*
++===============
++idFileSystemLocal::SavesOfOriginal
++
++The original game keeps its saves beside its paks, where the Frame build reads its data from. They're
++brought over as copies with names of their own (native/steam_saves.py), so that folder isn't searched.
++===============
++*/
++bool idFileSystemLocal::SavesOfOriginal( const directory_t *dir, const char *relativePath ) const {
++#ifdef DOOM3_NATIVE_FRAME
++	return !idStr::Icmpn( relativePath, "savegames", 9 ) && dir->path.Icmp( fs_savepath.GetString() ) && dir->path.Icmp( fs_devpath.GetString() );
++#else
++	return false;
++#endif
++}
++
++/*
++===========
++IsOriginalPak
++
++pak000 to pak099 and the game00 to game99 patches are id's own, pak399 is the VR data.
++===========
++*/
++static bool IsOriginalPak( const pack_t *pack ) {
++	idStr name;
++
++	if ( !pack || pack->addon ) {
++		return false;
++	}
++	name = pack->pakFilename;
++	name.StripPath();
++	return !name.Icmpn( "pak0", 4 ) || !name.Icmpn( "game", 4 );
++}
++
+ /*
+ ===========
+ idFileSystemLocal::OpenFileReadFlags
+@@ -3034,6 +3078,9 @@ idFile *idFileSystemLocal::OpenFileReadFlags( const char *relativePath, int sear
+ 	hash = HashFileName( relativePath );
+ 
+ 	for ( search = searchPaths; search; search = search->next ) {
++		if ( originalPaksOnly && !IsOriginalPak( search->pack ) ) {
++			continue;
++		}
+ 		if ( search->dir && ( searchFlags & FSFLAG_SEARCH_DIRS ) ) {
+ 			// check a file in the directory tree
+ 
+@@ -3047,6 +3094,10 @@ idFile *idFileSystemLocal::OpenFileReadFlags( const char *relativePath, int sear
+ 
+ 			dir = search->dir;
+ 
++			if ( SavesOfOriginal( dir, relativePath ) ) {
++				continue;
++			}
++
+ 			if(gamedir && strlen(gamedir)) {
+ 				if(dir->gamedir != gamedir) {
+ 					continue;
+diff --git a/app/src/main/jni/d3es-multithread-master/neo/framework/FileSystem.h b/app/src/main/jni/d3es-multithread-master/neo/framework/FileSystem.h
+index 553d15f..97531ab 100644
+--- a/app/src/main/jni/d3es-multithread-master/neo/framework/FileSystem.h
++++ b/app/src/main/jni/d3es-multithread-master/neo/framework/FileSystem.h
+@@ -288,6 +288,9 @@ public:
+ 
+ 							// ignore case and seperator char distinctions
+ 	virtual bool			FilenameCompare( const char *s1, const char *s2 ) const = 0;
++
++							// while on, files only come from the original game's own paks
++	virtual void			SetOriginalPaksOnly( bool only ) = 0;
+ };
+ 
+ extern idFileSystem *		fileSystem;
+diff --git a/app/src/main/jni/d3es-multithread-master/neo/framework/Session.cpp b/app/src/main/jni/d3es-multithread-master/neo/framework/Session.cpp
+index a59a229..f273a6c 100644
+--- a/app/src/main/jni/d3es-multithread-master/neo/framework/Session.cpp
++++ b/app/src/main/jni/d3es-multithread-master/neo/framework/Session.cpp
+@@ -1447,6 +1447,12 @@ Exits with mapSpawned = false
+ void idSessionLocal::UnloadMap() {
+ 	StopPlayingRenderDemo();
+ 
++#ifdef DOOM3_NATIVE_FRAME
++	// The last frame can still be drawing with what goes away here
++	extern void R_WaitForRenderThread();
++	R_WaitForRenderThread();
++#endif
++
+ 	// end the current map in the game
+ 	if ( game ) {
+ 		game->MapShutdown();
+@@ -2131,7 +2137,19 @@ bool idSessionLocal::LoadGame( const char *saveName ) {
+ 	// check the version, if it doesn't match, cancel the loadgame,
+ 	// but still load the map with the persistant playerInfo from the header
+ 	// so that the player doesn't lose too much progress.
+-	if ( savegameVersion <= 17) {	// handle savegame v16 in v17
++	// A version 17 save of the original game's own build can be read, see Script_Retail.h
++	bool fromOriginal = false;
++	if ( savegameVersion == 17 && !game.Length() ) {
++		int at = savegameFile->Tell(), build = 0;
++		savegameFile->ReadInt( build );
++		savegameFile->Seek( at, FS_SEEK_SET );
++		fromOriginal = ( build == 1304 );
++	}
++	if ( savegameVersion <= 17 && mapSpawnData.persistentPlayerInfo[0].GetNumKeyVals() ) {
++		// its weapons are numbered as in the original
++		mapSpawnData.persistentPlayerInfo[0].SetBool( "retail_weapons", true );
++	}
++	if ( savegameVersion <= 17 && !fromOriginal ) {	// handle savegame v16 in v17
+ 		common->Warning( "Savegame Version Too Early: aborting loadgame and starting level with persistent data" );
+ 		loadingSaveGame = false;
+ 		fileSystem->CloseFile( savegameFile );
+diff --git a/app/src/main/jni/d3es-multithread-master/neo/game/AFEntity.cpp b/app/src/main/jni/d3es-multithread-master/neo/game/AFEntity.cpp
+index 9bae43b..b570529 100644
+--- a/app/src/main/jni/d3es-multithread-master/neo/game/AFEntity.cpp
++++ b/app/src/main/jni/d3es-multithread-master/neo/game/AFEntity.cpp
+@@ -1022,7 +1022,9 @@ void idAFEntity_Gibbable::Restore( idRestoreGame *savefile ) {
+ 
+ 	savefile->ReadBool( gibbed );
+ 	savefile->ReadBool( hasCombatModel );
+-	savefile->ReadBool( wasThrown );
++	if ( !retailScripts.loading ) {
++		savefile->ReadBool( wasThrown );
++	}
+ 
+ 	InitSkeletonModel();
+ 
+diff --git a/app/src/main/jni/d3es-multithread-master/neo/game/Actor.cpp b/app/src/main/jni/d3es-multithread-master/neo/game/Actor.cpp
+index 8ecebc5..eb4204d 100644
+--- a/app/src/main/jni/d3es-multithread-master/neo/game/Actor.cpp
++++ b/app/src/main/jni/d3es-multithread-master/neo/game/Actor.cpp
+@@ -975,7 +975,9 @@ void idActor::Restore( idRestoreGame *savefile ) {
+ 
+ 	walkIK.Restore( savefile );
+ 	// Koz begin
+-	armIK.Init( this, IK_ANIM, modelOffset );
++	if ( !retailScripts.loading || !IsType( idPlayer::Type ) ) {	// the original's player has another skeleton, and he's replaced anyway
++		armIK.Init( this, IK_ANIM, modelOffset );
++	}
+ 	if ( armIK.IsInitialized() ) {
+ 		common->Printf( "ArmIK initialized for %s.\n",name.c_str() );
+ 	}
+@@ -998,8 +1000,10 @@ void idActor::Restore( idRestoreGame *savefile ) {
+ 	torsoAnim.Restore( savefile );
+ 	legsAnim.Restore( savefile );
+ 	// Koz begin
+-	leftHandAnim.Restore( savefile );
+-    rightHandAnim.Restore( savefile );
++	if ( !retailScripts.loading ) {
++		leftHandAnim.Restore( savefile );
++		rightHandAnim.Restore( savefile );
++	}
+ 	// Koz end
+ 
+ 	savefile->ReadBool( allowPain );
+@@ -1018,13 +1022,14 @@ void idActor::Restore( idRestoreGame *savefile ) {
+ 
+ 	idStr statename;
+ 
++	const bool remade = retailScripts.loading && IsType( idPlayer::Type );
+ 	savefile->ReadString( statename );
+-	if ( statename.Length() > 0 ) {
++	if ( statename.Length() > 0 && !remade ) {
+ 		state = GetScriptFunction( statename );
+ 	}
+ 
+ 	savefile->ReadString( statename );
+-	if ( statename.Length() > 0 ) {
++	if ( statename.Length() > 0 && !remade ) {
+ 		idealState = GetScriptFunction( statename );
+ 	}
+ 
+@@ -1266,6 +1271,18 @@ bool idActor::GetPhysicsToSoundTransform( idVec3 &origin, idMat3 &axis ) {
+ 
+ ***********************************************************************/
+ 
++/*
++=====================
++idActor::SetupRetailHands
++
++Only once everything is restored, as the new threads would take the numbers of others before that
++=====================
++*/
++void idActor::SetupRetailHands( void ) {
++	leftHandAnim.Init( this, &animator, ANIMCHANNEL_LEFTHAND );
++	rightHandAnim.Init( this, &animator, ANIMCHANNEL_RIGHTHAND );
++}
++
+ /*
+ ================
+ idActor::ShutdownThreads
+diff --git a/app/src/main/jni/d3es-multithread-master/neo/game/Actor.h b/app/src/main/jni/d3es-multithread-master/neo/game/Actor.h
+index 4700f0c..6c0cda8 100644
+--- a/app/src/main/jni/d3es-multithread-master/neo/game/Actor.h
++++ b/app/src/main/jni/d3es-multithread-master/neo/game/Actor.h
+@@ -146,6 +146,7 @@ public:
+ 
+ 							// script state management
+ 	void					ShutdownThreads( void );
++	void					SetupRetailHands( void );	// after a save from the original game, which has no hand channels
+ 	virtual bool			ShouldConstructScriptObjectAtSpawn( void ) const;
+ 	virtual idThread *		ConstructScriptObject( void );
+ 	void					UpdateScript( void );
+diff --git a/app/src/main/jni/d3es-multithread-master/neo/game/Game_local.cpp b/app/src/main/jni/d3es-multithread-master/neo/game/Game_local.cpp
+index 4aab0dd..84cdd76 100644
+--- a/app/src/main/jni/d3es-multithread-master/neo/game/Game_local.cpp
++++ b/app/src/main/jni/d3es-multithread-master/neo/game/Game_local.cpp
+@@ -1836,6 +1836,15 @@ bool idGameLocal::InitFromSaveGame( const char *mapName, idRenderWorld *renderWo
+ 		}
+ 	}
+ 
++	// build 1304 is the original game's last patch
++	retailScripts.loading = false;
++	if ( !modernSave && savegame.GetBuildNumber() == 1304 && !fileSystem->RunningD3XP() ) {
++		retailScripts.Begin();
++		SetScriptFPS( renderSystem->GetRefresh() );
++	}
++	const bool retailSave = retailScripts.loading;
++	oldSaveVersion = retailSave;
++
+     // Create the list of all objects in the game
+ 	savegame.CreateObjects();
+ 
+@@ -1845,6 +1854,10 @@ bool idGameLocal::InitFromSaveGame( const char *mapName, idRenderWorld *renderWo
+ 		// Abort the load process, and let the session know so that it can restart the level
+ 		// with the player persistent data.
+ 		savegame.DeleteObjects();
++		if ( retailSave ) {
++			Warning( "Starting the level instead of loading the save: %s", retailScripts.error.c_str() );
++			retailScripts.End();
++		}
+ 		program.Restart();
+ 
+ 		return false;
+@@ -1873,6 +1886,9 @@ bool idGameLocal::InitFromSaveGame( const char *mapName, idRenderWorld *renderWo
+ 	}
+ 
+ 	savegame.ReadDict( &si );
++	if ( retailSave ) {
++		si.Delete( "devmap" );
++	}
+ 	SetServerInfo( si );
+ 
+ 	savegame.ReadInt( numClients );
+@@ -1977,7 +1993,7 @@ bool idGameLocal::InitFromSaveGame( const char *mapName, idRenderWorld *renderWo
+ 		int value1 = 0; int value2 = 0;
+ 		savegame.ReadInt( value1 );
+ 		savegame.ReadInt( value2 );
+-		oldSaveVersion = ( value1 == vacuumAreaNum ) || ( value2 == entityDefBits );
++		oldSaveVersion = retailSave || ( value1 == vacuumAreaNum ) || ( value2 == entityDefBits );
+ 		if ( !oldSaveVersion ) {
+ 			msec = value1;
+ 			vacuumAreaNum = value2;
+@@ -2078,6 +2094,7 @@ bool idGameLocal::InitFromSaveGame( const char *mapName, idRenderWorld *renderWo
+ 	idEvent::Restore( &savegame );
+ 
+ 	savegame.RestoreObjects();
++	retailScripts.loading = false;
+ 
+ 	mpGame.Reset();
+ 
+@@ -2109,6 +2126,16 @@ bool idGameLocal::InitFromSaveGame( const char *mapName, idRenderWorld *renderWo
+ 
+ 	gamestate = GAMESTATE_ACTIVE;
+ 
++	if ( retailSave ) {
++		if ( retailScripts.error.Length() ) {
++			idStr why = retailScripts.error;
++			retailScripts.End();
++			Error( "This save can't go on: %s", why.c_str() );
++		}
++		retailScripts.End();
++		RemakeRetailPlayer();
++	}
++
+ 	return true;
+ }
+ 
+@@ -2162,6 +2189,8 @@ void idGameLocal::MapShutdown( void ) {
+ 
+ 	gamestate = GAMESTATE_SHUTDOWN;
+ 
++	retailScripts.End();	// a save from the original that failed halfway leaves it on
++
+ 	if ( gameRenderWorld ) {
+ 		// clear any debug lines, text, and polygons
+ 		gameRenderWorld->DebugClearLines( 0 );
+@@ -2555,6 +2584,38 @@ void idGameLocal::SetScriptFPS( const float engineHz )
+     }
+ }
+ 
++/*
++===============
++idGameLocal::RemakeRetailPlayer
++
++The player of a save from the original has the original's body, hands and scripts. This puts the
++port's own player where he stood, with everything that he carried. Everyone who knew him by his
++number and spawn id still does.
++===============
++*/
++void idGameLocal::RemakeRetailPlayer( void ) {
++	idPlayer	*player = GetLocalPlayer();
++	int			spawnId = spawnIds[ localClientNum ];
++	int			count = spawnCount;
++
++	if ( !player ) {
++		Error( "This save has no player" );
++	}
++	player->LeaveRetail();
++	delete player;
++
++	for ( idEntity *ent = spawnedEntities.Next(); ent != NULL; ent = ent->spawnNode.Next() ) {
++		if ( ent->IsType( idActor::Type ) ) {
++			static_cast<idActor *>( ent )->SetupRetailHands();
++		}
++	}
++
++	spawnCount = spawnId;
++	SpawnPlayer( localClientNum );
++	spawnCount += count;
++	GetLocalPlayer()->ArriveRetail();
++}
++
+ /*
+ ===========
+ idGameLocal::SpawnPlayer
+diff --git a/app/src/main/jni/d3es-multithread-master/neo/game/Game_local.h b/app/src/main/jni/d3es-multithread-master/neo/game/Game_local.h
+index 0bb352d..763fcfc 100644
+--- a/app/src/main/jni/d3es-multithread-master/neo/game/Game_local.h
++++ b/app/src/main/jni/d3es-multithread-master/neo/game/Game_local.h
+@@ -40,6 +40,7 @@ If you have questions concerning this license or the applicable additional terms
+ #include "physics/Clip.h"
+ #include "physics/Push.h"
+ #include "script/Script_Program.h"
++#include "script/Script_Retail.h"
+ #include "ai/AAS.h"
+ #include "anim/Anim.h"
+ #include "Pvs.h"
+@@ -568,6 +569,7 @@ public:
+ 	void					SetUIAspectRatio(idUserInterface *ui) const;
+ 
+ 	// Koz made public
++	void					RemakeRetailPlayer( void );
+ 	void					SetScriptFPS( const float com_engineHz );
+ 	// Koz end
+ 
+diff --git a/app/src/main/jni/d3es-multithread-master/neo/game/Player.cpp b/app/src/main/jni/d3es-multithread-master/neo/game/Player.cpp
+index 2b94303..8bb5214 100644
+--- a/app/src/main/jni/d3es-multithread-master/neo/game/Player.cpp
++++ b/app/src/main/jni/d3es-multithread-master/neo/game/Player.cpp
+@@ -522,6 +522,451 @@ void idInventory::GetPersistantData( idDict &dict ) {
+ 	}
+ }
+ 
++/*
++================
++retailPlayer_t
++
++What the player of a save from the original game takes along into the port's own player.
++================
++*/
++typedef struct {
++	bool					arriving;
++	playerPState_t			move;
++	idAngles				viewAngles;
++	idStr					skin;
++	int						health;
++	idInventory				inventory;
++	bool					hiddenWeapon;
++	bool					godmode;
++	float					stamina;
++	int						airTics;
++	float					healthPool;
++	int						nextHealthPulse;
++	bool					healthPulse;
++	int						nextHealthTake;
++	float					influenceFov;
++	int						influenceActive;
++	float					influenceRadius;
++	idEntity				*influenceEntity;
++	const idMaterial		*influenceMaterial;
++	const idDeclSkin		*influenceSkin;
++	idCamera				*privateCameraView;
++	idList<idActor *>		enemies;
++} retailPlayer_t;
++
++static retailPlayer_t retailPlayer;
++
++/*
++================
++RenumberRetailWeapons
++
++The port has its weapons in other slots than the original, so a level started from one of its saves
++would hand out the wrong ones.
++================
++*/
++static void RenumberRetailWeapons( idDict &info ) {
++	static const char *names[] = { "weapon_fists", "weapon_pistol", "weapon_shotgun", "weapon_machinegun", "weapon_chaingun",
++		"weapon_handgrenade", "weapon_plasmagun", "weapon_rocketlauncher", "weapon_bfg", "weapon_soulcube", "weapon_chainsaw",
++		"weapon_flashlight", "weapon_pda" };
++	const int num = sizeof( names ) / sizeof( names[ 0 ] );
++	const idDeclEntityDef *def = gameLocal.FindEntityDef( "player_doommarine", false );
++
++	if ( !info.GetBool( "retail_weapons" ) || !def ) {
++		return;
++	}
++	int old = info.GetInt( "weapon_bits" ), held = info.GetInt( "current_weapon", "1" );
++	int bits = 0, current = -1, clips[ num ];
++
++	for ( int i = 0; i < num; i++ ) {
++		clips[ i ] = info.GetInt( va( "clip%i", i ), "-1" );
++		info.Delete( va( "clip%i", i ) );
++	}
++	for ( int i = 0; i < num; i++ ) {
++		for ( int slot = 0; slot < MAX_WEAPONS; slot++ ) {
++			if ( idStr::Icmp( def->dict.GetString( va( "def_weapon%d", slot ) ), names[ i ] ) ) {
++				continue;
++			}
++			if ( old & ( 1 << i ) ) {
++				bits |= 1 << slot;
++				info.SetInt( va( "clip%i", slot ), clips[ i ] );
++			}
++			// the flashlight and the PDA aren't held as weapons here
++			if ( i == ( ( held >= num - 2 ) ? 1 : held ) ) {
++				current = slot;
++			}
++			break;
++		}
++	}
++	info.SetInt( "weapon_bits", bits );
++	info.SetInt( "current_weapon", current );
++	info.Delete( "retail_weapons" );
++}
++
++/*
++================
++idPlayer::RestoreRetail
++
++The original's idPlayer::Restore. It only has to read what's there, LeaveRetail then takes along
++what matters.
++================
++*/
++void idPlayer::RestoreRetail( idRestoreGame *savefile ) {
++	int	  i;
++	int	  num;
++	float set;
++
++	savefile->ReadUsercmd( usercmd );
++	playerView.Restore( savefile );
++
++	savefile->ReadBool( noclip );
++	savefile->ReadBool( godmode );
++
++	savefile->ReadAngles( spawnAngles );
++	savefile->ReadAngles( viewAngles );
++	savefile->ReadAngles( cmdAngles );
++
++	memset( usercmd.angles, 0, sizeof( usercmd.angles ) );
++	SetViewAngles( viewAngles );
++	spawnAnglesSet = true;
++
++	savefile->ReadInt( buttonMask );
++	savefile->ReadInt( oldButtons );
++	savefile->ReadInt( oldFlags );
++
++	usercmd.flags = 0;
++	oldFlags = 0;
++
++	savefile->ReadInt( lastHitTime );
++	savefile->ReadInt( lastSndHitTime );
++	savefile->ReadInt( lastSavingThrowTime );
++
++	// Re-link idBoolFields to the scriptObject, values will be restored in scriptObject's restore
++	LinkScriptVariables();
++
++	for ( i = 0; i < 2; i++ ) {
++		hands[ i ].Init( this, i );
++	}
++	idEntityPtr<idWeapon> held;
++	bool gone;
++
++	inventory.Restore( savefile );
++	held.Restore( savefile );
++	hands[ 0 ].weapon = held;
++
++	for ( i = 0; i < inventory.emails.Num(); i++ ) {
++		GetPDA()->AddEmail( inventory.emails[i] );
++	}
++
++	savefile->ReadUserInterface( hud );
++	savefile->ReadUserInterface( objectiveSystem );
++	savefile->ReadBool( objectiveSystemOpen );
++
++	savefile->ReadInt( weapon_soulcube );
++	savefile->ReadInt( weapon_pda );
++	savefile->ReadInt( weapon_fists );
++
++	savefile->ReadInt( heartRate );
++
++	savefile->ReadFloat( set );
++	heartInfo.SetStartTime( set );
++	savefile->ReadFloat( set );
++	heartInfo.SetDuration( set );
++	savefile->ReadFloat( set );
++	heartInfo.SetStartValue( set );
++	savefile->ReadFloat( set );
++	heartInfo.SetEndValue( set );
++
++	savefile->ReadInt( lastHeartAdjust );
++	savefile->ReadInt( lastHeartBeat );
++	savefile->ReadInt( lastDmgTime );
++	savefile->ReadInt( deathClearContentsTime );
++	savefile->ReadBool( doingDeathSkin );
++	savefile->ReadInt( lastArmorPulse );
++	savefile->ReadFloat( stamina );
++	savefile->ReadFloat( healthPool );
++	savefile->ReadInt( nextHealthPulse );
++	savefile->ReadBool( healthPulse );
++	savefile->ReadInt( nextHealthTake );
++	savefile->ReadBool( healthTake );
++
++	savefile->ReadBool( hiddenWeapon );
++	soulCubeProjectile.Restore( savefile );
++
++	savefile->ReadInt( spectator );
++	savefile->ReadVec3( colorBar );
++	savefile->ReadInt( colorBarIndex );
++	savefile->ReadBool( scoreBoardOpen );
++	savefile->ReadBool( forceScoreBoard );
++	savefile->ReadBool( forceRespawn );
++	savefile->ReadBool( spectating );
++	savefile->ReadInt( lastSpectateTeleport );
++	savefile->ReadBool( lastHitToggle );
++	savefile->ReadBool( forcedReady );
++	savefile->ReadBool( wantSpectate );
++	savefile->ReadBool( gone );
++	savefile->ReadBool( useInitialSpawns );
++	savefile->ReadInt( latchedTeam );
++	savefile->ReadInt( tourneyRank );
++	savefile->ReadInt( tourneyLine );
++
++	teleportEntity.Restore( savefile );
++	savefile->ReadInt( teleportKiller );
++
++	savefile->ReadInt( minRespawnTime );
++	savefile->ReadInt( maxRespawnTime );
++
++	savefile->ReadVec3( firstPersonViewOrigin );
++	savefile->ReadMat3( firstPersonViewAxis );
++
++	// don't bother saving dragEntity since it's a dev tool
++	dragEntity.Clear();
++
++	savefile->ReadJoint( hipJoint );
++	savefile->ReadJoint( chestJoint );
++	savefile->ReadJoint( headJoint );
++
++	savefile->ReadStaticObject( physicsObj );
++	RestorePhysics( &physicsObj );
++
++	savefile->ReadInt( num );
++	aasLocation.SetGranularity( 1 );
++	aasLocation.SetNum( num );
++	for( i = 0; i < num; i++ ) {
++		savefile->ReadInt( aasLocation[ i ].areaNum );
++		savefile->ReadVec3( aasLocation[ i ].pos );
++	}
++
++	savefile->ReadInt( bobFoot );
++	savefile->ReadFloat( bobFrac );
++	savefile->ReadFloat( bobfracsin );
++	savefile->ReadInt( bobCycle );
++	savefile->ReadFloat( xyspeed );
++	savefile->ReadInt( stepUpTime );
++	savefile->ReadFloat( stepUpDelta );
++	savefile->ReadFloat( idealLegsYaw );
++	savefile->ReadFloat( legsYaw );
++	savefile->ReadBool( legsForward );
++	savefile->ReadFloat( oldViewYaw );
++	savefile->ReadAngles( viewBobAngles );
++	savefile->ReadVec3( viewBob );
++	savefile->ReadInt( landChange );
++	savefile->ReadInt( landTime );
++
++	savefile->ReadInt( hands[ 0 ].currentWeapon );
++	savefile->ReadInt( num );		// the weapon he was changing to
++	savefile->ReadInt( hands[ 0 ].previousWeapon );
++	savefile->ReadInt( hands[ 0 ].weaponSwitchTime );
++	savefile->ReadBool( weaponEnabled );
++	savefile->ReadBool( showWeaponViewModel );
++
++	savefile->ReadSkin( skin );
++	savefile->ReadSkin( powerUpSkin );
++	savefile->ReadString( baseSkinName );
++
++	savefile->ReadInt( numProjectilesFired );
++	savefile->ReadInt( numProjectileHits );
++
++	savefile->ReadBool( airless );
++	savefile->ReadInt( airTics );
++	savefile->ReadInt( lastAirDamage );
++
++	savefile->ReadBool( gibDeath );
++	savefile->ReadBool( gibsLaunched );
++	savefile->ReadVec3( gibsDir );
++
++	savefile->ReadFloat( set );
++	zoomFov.SetStartTime( set );
++	savefile->ReadFloat( set );
++	zoomFov.SetDuration( set );
++	savefile->ReadFloat( set );
++	zoomFov.SetStartValue( set );
++	savefile->ReadFloat( set );
++	zoomFov.SetEndValue( set );
++
++	savefile->ReadFloat( set );
++	centerView.SetStartTime( set );
++	savefile->ReadFloat( set );
++	centerView.SetDuration( set );
++	savefile->ReadFloat( set );
++	centerView.SetStartValue( set );
++	savefile->ReadFloat( set );
++	centerView.SetEndValue( set );
++
++	savefile->ReadBool( fxFov );
++
++	savefile->ReadFloat( influenceFov );
++	savefile->ReadInt( influenceActive );
++	savefile->ReadFloat( influenceRadius );
++	savefile->ReadObject( reinterpret_cast<idClass *&>( influenceEntity ) );
++	savefile->ReadMaterial( influenceMaterial );
++	savefile->ReadSkin( influenceSkin );
++
++	savefile->ReadObject( reinterpret_cast<idClass *&>( privateCameraView ) );
++
++	for( i = 0; i < NUM_LOGGED_VIEW_ANGLES; i++ ) {
++		savefile->ReadAngles( loggedViewAngles[ i ] );
++	}
++	for( i = 0; i < NUM_LOGGED_ACCELS; i++ ) {
++		savefile->ReadInt( loggedAccel[ i ].time );
++		savefile->ReadVec3( loggedAccel[ i ].dir );
++	}
++	savefile->ReadInt( currentLoggedAccel );
++
++	savefile->ReadObject( reinterpret_cast<idClass *&>( focusGUIent ) );
++	// can't save focusUI
++	focusUI = NULL;
++	savefile->ReadObject( reinterpret_cast<idClass *&>( focusCharacter ) );
++	savefile->ReadInt( talkCursor );
++	savefile->ReadInt( focusTime );
++	savefile->ReadObject( reinterpret_cast<idClass *&>( focusVehicle ) );
++	savefile->ReadUserInterface( cursor );
++
++	savefile->ReadInt( oldMouseX );
++	savefile->ReadInt( oldMouseY );
++
++	savefile->ReadString( pdaAudio );
++	savefile->ReadString( pdaVideo );
++	savefile->ReadString( pdaVideoWave );
++
++	savefile->ReadBool( tipUp );
++	savefile->ReadBool( objectiveUp );
++
++	savefile->ReadInt( lastDamageDef );
++	savefile->ReadVec3( lastDamageDir );
++	savefile->ReadInt( lastDamageLocation );
++	savefile->ReadInt( smoothedFrame );
++	savefile->ReadBool( smoothedOriginUpdated );
++	savefile->ReadVec3( smoothedOrigin );
++	savefile->ReadAngles( smoothedAngles );
++
++	savefile->ReadBool( ready );
++	savefile->ReadBool( respawning );
++	savefile->ReadBool( leader );
++	savefile->ReadInt( lastSpectateChange );
++	savefile->ReadInt( lastTeleFX );
++
++	// set the pm_ cvars
++	const idKeyValue	*kv;
++	kv = spawnArgs.MatchPrefix( "pm_", NULL );
++	while( kv ) {
++		cvarSystem->SetCVarString( kv->GetKey(), kv->GetValue() );
++		kv = spawnArgs.MatchPrefix( "pm_", kv );
++	}
++
++	savefile->ReadFloat( set );
++	pm_stamina.SetFloat( set );
++}
++
++/*
++================
++idPlayer::LeaveRetail
++================
++*/
++void idPlayer::LeaveRetail( void ) {
++	idDict &info = gameLocal.persistentPlayerInfo[ entityNumber ];
++	retailPlayer_t &r = retailPlayer;
++
++	info.Clear();
++	inventory.GetPersistantData( info );
++	info.SetInt( "health", health );
++	info.SetInt( "current_weapon", hands[ 0 ].currentWeapon );
++	info.SetBool( "retail_weapons", true );
++
++	r.arriving			= true;
++	r.move				= physicsObj.GetPState();
++	r.viewAngles		= viewAngles;
++	r.skin				= spawnArgs.GetString( "spawn_skin" );
++	r.health			= health;
++	r.inventory.Clear();
++	r.inventory.maxHealth		= inventory.maxHealth;
++	r.inventory.maxarmor		= inventory.maxarmor;
++	r.inventory.powerups		= inventory.powerups;
++	memcpy( r.inventory.powerupEndTime, inventory.powerupEndTime, sizeof( inventory.powerupEndTime ) );
++	r.inventory.deplete_armor	= inventory.deplete_armor;
++	r.inventory.deplete_rate	= inventory.deplete_rate;
++	r.inventory.deplete_ammount	= inventory.deplete_ammount;
++	r.inventory.nextArmorDepleteTime = inventory.nextArmorDepleteTime;
++	r.inventory.pdaSecurity		= inventory.pdaSecurity;
++	r.inventory.objectiveNames	= inventory.objectiveNames;
++	r.hiddenWeapon		= hiddenWeapon;
++	r.godmode			= godmode;
++	r.stamina			= stamina;
++	r.airTics			= airTics;
++	r.healthPool		= healthPool;
++	r.nextHealthPulse	= nextHealthPulse;
++	r.healthPulse		= healthPulse;
++	r.nextHealthTake	= nextHealthTake;
++	r.influenceFov		= influenceFov;
++	r.influenceActive	= influenceActive;
++	r.influenceRadius	= influenceRadius;
++	r.influenceEntity	= influenceEntity;
++	r.influenceMaterial	= influenceMaterial;
++	r.influenceSkin		= influenceSkin;
++	r.privateCameraView	= privateCameraView;
++	r.enemies.Clear();
++	for ( idActor *ent = enemyList.Next(); ent != NULL; ent = ent->enemyNode.Next() ) {
++		r.enemies.Append( ent );
++	}
++
++	// gone now and not at the next frame, as the new player's have the same names
++	delete head.GetEntity();
++	for ( int i = 0; i < attachments.Num(); i++ ) {
++		delete attachments[ i ].ent.GetEntity();
++	}
++}
++
++/*
++================
++idPlayer::ArriveRetail
++================
++*/
++void idPlayer::ArriveRetail( void ) {
++	retailPlayer_t &r = retailPlayer;
++
++	// the level gave these when it was entered
++	CancelEvents( &EV_Player_LevelTrigger );
++
++	health							= r.health;
++	inventory.maxHealth				= r.inventory.maxHealth;
++	inventory.maxarmor				= r.inventory.maxarmor;
++	inventory.powerups				= r.inventory.powerups;
++	memcpy( inventory.powerupEndTime, r.inventory.powerupEndTime, sizeof( inventory.powerupEndTime ) );
++	inventory.deplete_armor			= r.inventory.deplete_armor;
++	inventory.deplete_rate			= r.inventory.deplete_rate;
++	inventory.deplete_ammount		= r.inventory.deplete_ammount;
++	inventory.nextArmorDepleteTime	= r.inventory.nextArmorDepleteTime;
++	inventory.pdaSecurity			= r.inventory.pdaSecurity;
++	inventory.objectiveNames		= r.inventory.objectiveNames;
++
++	hiddenWeapon		= r.hiddenWeapon;
++	if ( !hiddenWeapon ) {
++		hands[ vr_weaponHand.GetInteger() ].idealWeapon = spawnArgs.GetInt( "current_weapon", "1" );
++	}
++	godmode				= r.godmode;
++	stamina				= r.stamina;
++	airTics				= r.airTics;
++	healthPool			= r.healthPool;
++	nextHealthPulse		= r.nextHealthPulse;
++	healthPulse			= r.healthPulse;
++	nextHealthTake		= r.nextHealthTake;
++	influenceFov		= r.influenceFov;
++	influenceActive		= r.influenceActive;
++	influenceRadius		= r.influenceRadius;
++	influenceEntity		= r.influenceEntity;
++	influenceMaterial	= r.influenceMaterial;
++	influenceSkin		= r.influenceSkin;
++	privateCameraView	= r.privateCameraView;
++	for ( int i = 0; i < r.enemies.Num(); i++ ) {
++		r.enemies[ i ]->enemyNode.AddToEnd( enemyList );
++	}
++
++	physicsObj.SetPState( r.move );
++	UpdateVisuals();
++	r.enemies.Clear();
++	r.inventory.Clear();
++	r.arriving = false;
++}
++
+ /*
+ ==============
+ idInventory::RestoreInventory
+@@ -761,10 +1206,11 @@ void idInventory::Restore( idRestoreGame *savefile ) {
+ 	for( i = 0; i < AMMO_NUMTYPES; i++ ) {
+ 		savefile->ReadInt( ammo[ i ] );
+ 	}
+-	for( i = 0; i < MAX_WEAPONS; i++ ) {
++	// the original has 16 weapons and 4 powerups
++	for( i = 0; i < ( retailScripts.loading ? 16 : MAX_WEAPONS ); i++ ) {
+ 		savefile->ReadInt( clip[ i ] );
+ 	}
+-	for( i = 0; i < MAX_POWERUPS; i++ ) {
++	for( i = 0; i < ( retailScripts.loading ? ADRENALINE + 1 : MAX_POWERUPS ); i++ ) {
+ 		savefile->ReadInt( powerupEndTime[ i ] );
+ 	}
+ 
+@@ -2803,6 +3249,11 @@ void idPlayer::Restore( idRestoreGame *savefile ) {
+ 	int num;
+ 	float set;
+ 
++	if ( retailScripts.loading ) {
++		RestoreRetail( savefile );
++		return;
++	}
++
+ 	savefile->ReadUsercmd(usercmd);
+ 	playerView.Restore(savefile);
+ 
+@@ -3515,6 +3966,16 @@ void idPlayer::SelectInitialSpawnPoint( idVec3 &origin, idAngles &angles ) {
+ 	idEntity *spot;
+ 	idStr skin;
+ 
++	if ( retailPlayer.arriving ) {
++		// back to where the save was made, without starting the level's own events again
++		origin = retailPlayer.move.origin;
++		angles = retailPlayer.viewAngles;
++		if ( retailPlayer.skin.Length() ) {
++			spawnArgs.Set( "spawn_skin", retailPlayer.skin );
++		}
++		return;
++	}
++
+ 	spot = gameLocal.SelectInitialSpawnPoint( this );
+ 
+ 	// set the player skin from the spawn location
+@@ -3627,7 +4088,9 @@ void idPlayer::SpawnToPoint( const idVec3 &spawn_origin, const idAngles &spawn_a
+ 	// kill anything at the new position
+ 	if ( !spectating ) {
+ 		physicsObj.SetClipMask( MASK_PLAYERSOLID ); // the clip mask is usually maintained in Move(), but KillBox requires it
+-		gameLocal.KillBox( this );
++		if ( !retailPlayer.arriving ) {
++			gameLocal.KillBox( this );
++		}
+ 	}
+ 
+ 	// don't allow full run speed for a bit
+@@ -3694,6 +4157,7 @@ void idPlayer::RestorePersistantInfo( void ) {
+ 	if ( gameLocal.isMultiplayer ) {
+ 		gameLocal.persistentPlayerInfo[entityNumber].Clear();
+ 	}
++	RenumberRetailWeapons( gameLocal.persistentPlayerInfo[entityNumber] );
+ 
+ 	spawnArgs.Copy( gameLocal.persistentPlayerInfo[entityNumber] );
+ 
+diff --git a/app/src/main/jni/d3es-multithread-master/neo/game/Player.h b/app/src/main/jni/d3es-multithread-master/neo/game/Player.h
+index 759efdf..d3da4f8 100644
+--- a/app/src/main/jni/d3es-multithread-master/neo/game/Player.h
++++ b/app/src/main/jni/d3es-multithread-master/neo/game/Player.h
+@@ -766,6 +766,9 @@ public:
+ 	void					SetClipModel( void );	// spectator mode uses a different bbox size
+ 
+ 	void					SavePersistantInfo( void );
++	void					RestoreRetail( idRestoreGame *savefile );	// from a save of the original game, see Script_Retail.h
++	void					LeaveRetail( void );
++	void					ArriveRetail( void );
+ 	void					RestorePersistantInfo( void );
+ 	void					SetLevelTrigger( const char *levelName, const char *triggerName );
+ 
+diff --git a/app/src/main/jni/d3es-multithread-master/neo/game/Weapon.cpp b/app/src/main/jni/d3es-multithread-master/neo/game/Weapon.cpp
+index 594dbd0..4f243b7 100644
+--- a/app/src/main/jni/d3es-multithread-master/neo/game/Weapon.cpp
++++ b/app/src/main/jni/d3es-multithread-master/neo/game/Weapon.cpp
+@@ -668,6 +668,10 @@ void idWeapon::Restore( idRestoreGame *savefile ) {
+ 	savefile->ReadBool( allowDrop );
+ 	savefile->ReadObject( reinterpret_cast<idClass *&>( projectileEnt ) );
+ 
++	if ( retailScripts.loading ) {
++		return;		// the original's weapons end here, and this one is about to be replaced
++	}
++
+ 	savefile->ReadStaticObject( grabber );
+ 	savefile->ReadInt( grabberState );
+ 
+diff --git a/app/src/main/jni/d3es-multithread-master/neo/game/anim/Anim_Blend.cpp b/app/src/main/jni/d3es-multithread-master/neo/game/anim/Anim_Blend.cpp
+index 807aba1..79f259c 100644
+--- a/app/src/main/jni/d3es-multithread-master/neo/game/anim/Anim_Blend.cpp
++++ b/app/src/main/jni/d3es-multithread-master/neo/game/anim/Anim_Blend.cpp
+@@ -3295,7 +3295,20 @@ void idAnimator::Restore( idRestoreGame *savefile ) {
+ 
+ 	savefile->ReadBool( removeOriginOffset );
+ 
+-	for( i = ANIMCHANNEL_ALL; i < ANIM_NumAnimChannels; i++ ) {
++	// a model with another skeleton here, such as the player's, starts from its own pose
++	if ( retailScripts.loading && modelDef && modelDef->ModelHandle() && numJoints != modelDef->ModelHandle()->NumJoints() ) {
++		jointMods.DeleteContents( true );
++		AFPoseJoints.Clear();
++		AFPoseJointMods.Clear();
++		AFPoseJointFrame.Clear();
++		Mem_Free16( joints );
++		joints = NULL;
++		modelDef->SetupJoints( &numJoints, &joints, frameBounds, removeOriginOffset );
++	}
++
++	// the original has no channels for the hands
++	const int numChannels = retailScripts.loading ? ANIMCHANNEL_RIGHTHAND : ANIM_NumAnimChannels;
++	for( i = ANIMCHANNEL_ALL; i < numChannels; i++ ) {
+ 		for( j = 0; j < ANIM_MaxAnimsPerChannel; j++ ) {
+ 			channels[ i ][ j ].Restore( savefile, modelDef );
+ 		}
+diff --git a/app/src/main/jni/d3es-multithread-master/neo/game/gamesys/Event.cpp b/app/src/main/jni/d3es-multithread-master/neo/game/gamesys/Event.cpp
+index 91d165c..59e913a 100644
+--- a/app/src/main/jni/d3es-multithread-master/neo/game/gamesys/Event.cpp
++++ b/app/src/main/jni/d3es-multithread-master/neo/game/gamesys/Event.cpp
+@@ -867,6 +867,9 @@ void idEvent::Restore( idRestoreGame *savefile ) {
+ 
+ 		// read the args
+ 		savefile->ReadInt( argsize );
++		if ( retailScripts.loading && argsize > 0 ) {
++			argsize = event->eventdef->GetArgSize();	// the original's are smaller, but the values below are the same
++		}
+ 		if ( argsize != event->eventdef->GetArgSize() ) {
+ 			savefile->Error( "idEvent::Restore: arg size (%zd) doesn't match saved arg size(%d) on event '%s'", event->eventdef->GetArgSize(), argsize, event->eventdef->GetName() );
+ 		}
+@@ -895,7 +898,9 @@ void idEvent::Restore( idRestoreGame *savefile ) {
+ 						size += E_EVENT_SIZEOF_VEC;
+ 						break;
+ 					case D_EVENT_STRING :
+-						savefile->ReadString(s);
++						if ( !retailScripts.loading ) {		// the original doesn't save these
++							savefile->ReadString(s);
++						}
+ 						idStr::Copynz(reinterpret_cast<char *>(dataPtr), s, MAX_STRING_LEN);
+ 						size += MAX_STRING_LEN;
+ 						break;
+diff --git a/app/src/main/jni/d3es-multithread-master/neo/game/gamesys/SaveGame.cpp b/app/src/main/jni/d3es-multithread-master/neo/game/gamesys/SaveGame.cpp
+index d90c96c..8f7132e 100644
+--- a/app/src/main/jni/d3es-multithread-master/neo/game/gamesys/SaveGame.cpp
++++ b/app/src/main/jni/d3es-multithread-master/neo/game/gamesys/SaveGame.cpp
+@@ -1253,6 +1253,44 @@ void idRestoreGame::ReadModel( idRenderModel *&model ) {
+ 	}
+ }
+ 
++/*
++================
++idRestoreGame::ReadRetailUserInterface
++
++A save lists every window of a gui, so it has to be read into the original's version. Where the
++port has its own version, that one gets the values and is used.
++================
++*/
++void idRestoreGame::ReadRetailUserInterface( const char *name, bool unique, idUserInterface *&ui ) {
++	void	*ours = NULL, *theirs = NULL;
++	int		numOurs = fileSystem->ReadFile( name, &ours );
++
++	fileSystem->SetOriginalPaksOnly( true );
++	int		numTheirs = fileSystem->ReadFile( name, &theirs );
++	bool	same = ours && theirs && numOurs == numTheirs && !memcmp( ours, theirs, numOurs );
++	idUserInterface *old = uiManager->FindGui( name, true, unique || !same );
++	fileSystem->SetOriginalPaksOnly( false );
++	fileSystem->FreeFile( ours );
++	fileSystem->FreeFile( theirs );
++
++	if ( !old || !old->ReadFromSaveGame( file ) ) {
++		Error( "the gui '%s' can't be read", name );
++	}
++	ui = old;
++	if ( !same ) {
++		ui = uiManager->FindGui( name, true, true );
++		if ( ui ) {
++			for ( int i = 0; i < old->State().GetNumKeyVals(); i++ ) {
++				ui->SetStateString( old->State().GetKeyVal( i )->GetKey(), old->State().GetKeyVal( i )->GetValue() );
++			}
++		}
++		uiManager->DeAlloc( old );
++	}
++	if ( ui ) {
++		ui->StateChanged( gameLocal.time );
++	}
++}
++
+ /*
+ ================
+ idRestoreGame::ReadUserInterface
+@@ -1267,6 +1305,10 @@ void idRestoreGame::ReadUserInterface( idUserInterface *&ui ) {
+ 	} else {
+ 		bool unique;
+ 		ReadBool( unique );
++		if ( retailScripts.loading ) {
++			ReadRetailUserInterface( name, unique, ui );
++			return;
++		}
+ 		ui = uiManager->FindGui( name, true, unique );
+ 		if ( ui ) {
+ 			if ( ui->ReadFromSaveGame( file ) == false ) {
+diff --git a/app/src/main/jni/d3es-multithread-master/neo/game/gamesys/SaveGame.h b/app/src/main/jni/d3es-multithread-master/neo/game/gamesys/SaveGame.h
+index 242b99a..587dcfd 100644
+--- a/app/src/main/jni/d3es-multithread-master/neo/game/gamesys/SaveGame.h
++++ b/app/src/main/jni/d3es-multithread-master/neo/game/gamesys/SaveGame.h
+@@ -142,6 +142,7 @@ public:
+ 	void					ReadModelDef( const idDeclModelDef *&modelDef );
+ 	void					ReadModel( idRenderModel *&model );
+ 	void					ReadUserInterface( idUserInterface *&ui );
++	void					ReadRetailUserInterface( const char *name, bool unique, idUserInterface *&ui );
+ 	void					ReadRenderEntity( renderEntity_t &renderEntity );
+ 	void					ReadRenderLight( renderLight_t &renderLight );
+ 	void					ReadRefSound( refSound_t &refSound );
+diff --git a/app/src/main/jni/d3es-multithread-master/neo/game/physics/Physics_Player.cpp b/app/src/main/jni/d3es-multithread-master/neo/game/physics/Physics_Player.cpp
+index 2719566..d64fa0d 100644
+--- a/app/src/main/jni/d3es-multithread-master/neo/game/physics/Physics_Player.cpp
++++ b/app/src/main/jni/d3es-multithread-master/neo/game/physics/Physics_Player.cpp
+@@ -2055,6 +2055,22 @@ void idPhysics_Player::Save( idSaveGame *savefile ) const {
+ 	savefile->WriteInt( waterType );
+ }
+ 
++/*
++================
++idPhysics_Player::SetPState
++
++Takes over where another player was, crouching or on a ladder too.
++================
++*/
++void idPhysics_Player::SetPState( const playerPState_t &state ) {
++	current = state;
++	current.movementTime = 0;
++	saved = current;
++	if ( clipModel ) {
++		clipModel->Link( gameLocal.clip, self, 0, current.origin, clipModel->GetAxis() );
++	}
++}
++
+ /*
+ ================
+ idPhysics_Player::Restore
+@@ -2073,6 +2089,9 @@ void idPhysics_Player::Restore( idRestoreGame *savefile ) {
+ 
+ 	savefile->ReadUsercmd( command );
+ 	savefile->ReadVec3( commandForward );
++	if ( retailScripts.loading ) {
++		commandForward = idVec3( 1, 0, 0 );		// the original has its view angles here
++	}
+ 
+ 	savefile->ReadInt( framemsec );
+ 	savefile->ReadFloat( frametime );
+diff --git a/app/src/main/jni/d3es-multithread-master/neo/game/physics/Physics_Player.h b/app/src/main/jni/d3es-multithread-master/neo/game/physics/Physics_Player.h
+index 542893f..2e45ce1 100644
+--- a/app/src/main/jni/d3es-multithread-master/neo/game/physics/Physics_Player.h
++++ b/app/src/main/jni/d3es-multithread-master/neo/game/physics/Physics_Player.h
+@@ -135,6 +135,9 @@ public:	// common physics interface
+ 	// Koz
+ 	idVec3					MotionMove( idVec3 &moveVelocity ); // bool gravity, bool stepUp, bool stepDown, bool push );
+ 
++	const playerPState_t &	GetPState( void ) const { return current; }
++	void					SetPState( const playerPState_t &state );
++
+ private:
+ 	// player physics state
+ 	playerPState_t			current;
+diff --git a/app/src/main/jni/d3es-multithread-master/neo/game/script/Script_Interpreter.cpp b/app/src/main/jni/d3es-multithread-master/neo/game/script/Script_Interpreter.cpp
+index b6d044c..0ee1096 100644
+--- a/app/src/main/jni/d3es-multithread-master/neo/game/script/Script_Interpreter.cpp
++++ b/app/src/main/jni/d3es-multithread-master/neo/game/script/Script_Interpreter.cpp
+@@ -32,6 +32,7 @@ If you have questions concerning this license or the applicable additional terms
+ #include "script/Script_Thread.h"
+ 
+ #include "script/Script_Interpreter.h"
++#include "script/Script_Retail.h"
+ 
+ /*
+ ================
+@@ -107,6 +108,11 @@ void idInterpreter::Restore( idRestoreGame *savefile ) {
+ 	idStr funcname;
+ 	int func_index;
+ 
++	if ( retailScripts.loading ) {
++		RestoreRetail( savefile );
++		return;
++	}
++
+ 	savefile->ReadInt( callStackDepth );
+ 	for( i = 0; i < callStackDepth; i++ ) {
+ 		savefile->ReadInt( callStack[i].s );
+diff --git a/app/src/main/jni/d3es-multithread-master/neo/game/script/Script_Interpreter.h b/app/src/main/jni/d3es-multithread-master/neo/game/script/Script_Interpreter.h
+index e7ec0f6..ad5fe3c 100644
+--- a/app/src/main/jni/d3es-multithread-master/neo/game/script/Script_Interpreter.h
++++ b/app/src/main/jni/d3es-multithread-master/neo/game/script/Script_Interpreter.h
+@@ -92,6 +92,7 @@ public:
+ 	// save games
+ 	void				Save( idSaveGame *savefile ) const;				// archives object for save game file
+ 	void				Restore( idRestoreGame *savefile );				// unarchives object from save game file
++	void				RestoreRetail( idRestoreGame *savefile );		// the same from a save of the original game
+ 
+ 	void				SetThread( idThread *pThread );
+ 
+diff --git a/app/src/main/jni/d3es-multithread-master/neo/game/script/Script_Program.cpp b/app/src/main/jni/d3es-multithread-master/neo/game/script/Script_Program.cpp
+index 6e6ffd4..56c08eb 100644
+--- a/app/src/main/jni/d3es-multithread-master/neo/game/script/Script_Program.cpp
++++ b/app/src/main/jni/d3es-multithread-master/neo/game/script/Script_Program.cpp
+@@ -38,6 +38,7 @@ If you have questions concerning this license or the applicable additional terms
+ #include "Game_local.h"
+ 
+ #include "script/Script_Program.h"
++#include "script/Script_Retail.h"
+ 
+ // simple types.  function types are dynamically allocated
+ idTypeDef	type_void( ev_void, &def_void, "void", 0, NULL );
+@@ -928,6 +929,11 @@ void idScriptObject::Restore( idRestoreGame *savefile ) {
+ 	idStr typeName;
+ 	int size;
+ 
++	if ( retailScripts.loading ) {
++		retailScripts.RestoreObject( savefile, *this );
++		return;
++	}
++
+ 	savefile->ReadString( typeName );
+ 
+ 	// Empty string signals uninitialized object
+@@ -2028,6 +2034,10 @@ bool idProgram::Restore( idRestoreGame *savefile ) {
+ 	bool result = true;
+ 	idStr scriptname;
+ 
++	if ( retailScripts.loading ) {
++		return retailScripts.RestoreProgram( savefile );
++	}
++
+ 	savefile->ReadInt( num );
+ 	for ( i = 0; i < num; i++ ) {
+ 		savefile->ReadString( scriptname );
+diff --git a/app/src/main/jni/d3es-multithread-master/neo/game/script/Script_Program.h b/app/src/main/jni/d3es-multithread-master/neo/game/script/Script_Program.h
+index a257909..4c9b8c1 100644
+--- a/app/src/main/jni/d3es-multithread-master/neo/game/script/Script_Program.h
++++ b/app/src/main/jni/d3es-multithread-master/neo/game/script/Script_Program.h
+@@ -124,6 +124,7 @@ public:
+ 
+ 	etype_t				Type( void ) const;
+ 	int					Size( void ) const;
++	void				SetSize( int newSize ) { size = newSize; }
+ 
+ 	idTypeDef			*SuperClass( void ) const;
+ 
+@@ -533,6 +534,11 @@ public:
+ 	void										ReturnEntity( idEntity *ent );
+ 
+ 	int											NumFilenames( void ) { return fileList.Num( ); }
++
++	// saves from the original game, see Script_Retail.h
++	static void									SetRetailLayout( bool retail );
++	void										DescribeForRetail( idList<byte> &image, idList<struct retailVar_s> &globals, idList<struct retailFunction_s> &funcs, idList<struct retailObject_s> &objects );
++	byte										*VariableAt( int offset ) { return &variables[ offset ]; }
+ };
+ 
+ /*
+diff --git a/app/src/main/jni/d3es-multithread-master/neo/game/script/Script_Retail.cpp b/app/src/main/jni/d3es-multithread-master/neo/game/script/Script_Retail.cpp
+new file mode 100644
+index 0000000..407476e
+--- /dev/null
++++ b/app/src/main/jni/d3es-multithread-master/neo/game/script/Script_Retail.cpp
+@@ -0,0 +1,561 @@
++#include "sys/platform.h"
++#include "framework/FileSystem.h"
++
++#include "gamesys/Event.h"
++#include "gamesys/SysCvar.h"
++#include "gamesys/SaveGame.h"
++#include "script/Script_Compiler.h"
++#include "script/Script_Thread.h"
++#include "Entity.h"
++#include "Game_local.h"
++
++#include "script/Script_Retail.h"
++
++idRetailScripts retailScripts;
++
++extern idCVar g_ignoreSaveScriptChecksum;	// Script_Program.cpp
++
++/*
++================
++RetailTypeSize
++================
++*/
++int RetailTypeSize( etype_t type ) {
++	return ( type == ev_string ) ? MAX_STRING_LEN : ( type == ev_vector ) ? 12 : ( type == ev_void ) ? 0 : 4;
++}
++
++/*
++================
++RetailCopyValue
++
++Every script value sits in the low bytes of its place, so only the space around it differs.
++Pointers and field addresses only live within one statement and are dropped.
++================
++*/
++void RetailCopyValue( byte *to, const byte *from, etype_t type ) {
++	switch( type ) {
++	case ev_string :
++		memcpy( to, from, MAX_STRING_LEN );
++		to[ MAX_STRING_LEN - 1 ] = 0;
++		break;
++	case ev_vector :
++		memcpy( to, from, 12 );
++		break;
++	case ev_float :
++	case ev_entity :
++	case ev_object :
++	case ev_boolean :
++		memset( to, 0, sizeof( intptr_t ) );
++		memcpy( to, from, 4 );
++		break;
++	default :
++		break;
++	}
++}
++
++/*
++================
++idRetailScripts::Fail
++================
++*/
++void idRetailScripts::Fail( const char *fmt, ... ) {
++	va_list	argptr;
++	char	text[ 1024 ];
++
++	va_start( argptr, fmt );
++	idStr::vsnPrintf( text, sizeof( text ), fmt, argptr );
++	va_end( argptr );
++	if ( !error.Length() ) {
++		error = text;
++	}
++}
++
++/*
++================
++RetailKeys
++
++Makes keys unique, so the second "x" in the original goes to the second "x" here.
++================
++*/
++static void RetailKeys( idList<retailVar_t> &vars ) {
++	idHashIndex hash;
++	idList<int> count;
++
++	for ( int i = 0; i < vars.Num(); i++ ) {
++		int key = hash.GenerateKey( vars[ i ].key );
++		int j, n = 0;
++		for ( j = hash.First( key ); j != -1; j = hash.Next( j ) ) {
++			if ( vars[ j ].key == vars[ i ].key ) {
++				n = ++count[ j ];
++				break;
++			}
++		}
++		count.Append( 0 );
++		if ( j == -1 ) {
++			hash.Add( key, i );
++		} else {
++			vars[ i ].key += va( "#%d", n );
++		}
++	}
++}
++
++/*
++================
++RetailMatch
++================
++*/
++static void RetailMatch( idList<retailVar_t> &vars, const idList<retailVar_t> &now ) {
++	idHashIndex hash;
++
++	for ( int i = 0; i < now.Num(); i++ ) {
++		hash.Add( hash.GenerateKey( now[ i ].key ), i );
++	}
++	for ( int i = 0; i < vars.Num(); i++ ) {
++		vars[ i ].newOffset = -1;
++		for ( int j = hash.First( hash.GenerateKey( vars[ i ].key ) ); j != -1; j = hash.Next( j ) ) {
++			if ( now[ j ].key == vars[ i ].key ) {
++				vars[ i ].newOffset = now[ j ].offset;
++				break;
++			}
++		}
++	}
++}
++
++/*
++================
++idProgram::SetRetailLayout
++
++The sizes that the original's 32-bit build gives its types.
++================
++*/
++void idProgram::SetRetailLayout( bool retail ) {
++	idTypeDef *types[] = { &type_scriptevent, &type_namespace, &type_float, &type_entity, &type_field, &type_function,
++		&type_virtualfunction, &type_pointer, &type_object, &type_jumpoffset, &type_argsize, &type_boolean };
++
++	for ( int i = 0; i < (int)( sizeof( types ) / sizeof( types[ 0 ] ) ); i++ ) {
++		types[ i ]->SetSize( retail ? 4 : sizeof( intptr_t ) );
++	}
++	type_vector.SetSize( retail ? 12 : E_EVENT_SIZEOF_VEC );
++}
++
++/*
++================
++idProgram::DescribeForRetail
++
++Lists where everything in the compiled scripts lives.
++================
++*/
++void idProgram::DescribeForRetail( idList<byte> &image, idList<retailVar_t> &globals, idList<retailFunction_t> &funcs, idList<retailObject_t> &objects ) {
++	idHashIndex	hash;
++	int			i, j;
++
++	image.SetNum( numVariables );
++	memcpy( image.Ptr(), variables, numVariables );
++
++	funcs.SetGranularity( 256 );
++	funcs.SetNum( functions.Num() );
++	for ( i = 0; i < functions.Num(); i++ ) {
++		retailFunction_t &f = funcs[ i ];
++		f.name = functions[ i ].Name();
++		f.first = functions[ i ].firstStatement;
++		f.num = functions[ i ].eventdef ? 0 : functions[ i ].numStatements;
++		f.locals = functions[ i ].locals;
++		f.newIndex = -1;
++		for ( j = 0; j < f.num; j++ ) {
++			unsigned short op = statements[ f.first + j ].op;
++			if ( op == OP_CALL || op == OP_THREAD || op == OP_OBJTHREAD || op == OP_OBJECTCALL || op == OP_EVENTCALL || op == OP_SYSCALL ) {
++				f.calls.Append( j );
++			}
++		}
++	}
++
++	globals.SetGranularity( 1024 );
++	for ( i = 0; i < varDefs.Num(); i++ ) {
++		const idVarDef *def = varDefs[ i ];
++		const idVarDef *scope = def->scope;
++		retailVar_t v;
++
++		if ( !scope || !scope->TypeDef() ) {
++			continue;
++		}
++		v.type = def->Type();
++		if ( v.type != ev_string && v.type != ev_float && v.type != ev_vector && v.type != ev_entity && v.type != ev_object && v.type != ev_boolean ) {
++			continue;
++		}
++		v.newOffset = -1;
++		if ( scope->Type() == ev_function ) {
++			if ( def->initialized == idVarDef::stackVariable && scope->value.functionPtr ) {
++				v.key = va( "%s/%d", def->Name(), v.type );
++				v.offset = def->value.stackOffset;
++				funcs[ GetFunctionIndex( scope->value.functionPtr ) ].vars.Append( v );
++			}
++		} else if ( scope->Type() == ev_namespace && idStr::Cmp( def->Name(), "<IMMEDIATE>" ) ) {
++			if ( def->value.bytePtr >= variables && def->value.bytePtr < variables + numVariables ) {
++				for ( ; scope && scope != &def_namespace && scope->Type() == ev_namespace; scope = scope->scope ) {
++					v.key = idStr( scope->Name() ) + "::" + v.key;
++				}
++				v.key += va( "%s/%d", def->Name(), v.type );
++				v.offset = def->value.bytePtr - variables;
++				globals.Append( v );
++			}
++		}
++	}
++	RetailKeys( globals );
++	for ( i = 0; i < funcs.Num(); i++ ) {
++		RetailKeys( funcs[ i ].vars );
++	}
++
++	for ( i = 0; i < types.Num(); i++ ) {
++		if ( types[ i ]->Type() != ev_object ) {
++			continue;
++		}
++		retailObject_t &o = objects.Alloc();
++		o.name = types[ i ]->Name();
++		o.size = types[ i ]->Size();
++		for ( const idTypeDef *t = types[ i ]; t && t != &type_object; t = t->SuperClass() ) {
++			int offset = ( t->SuperClass() && t->SuperClass() != &type_object ) ? t->SuperClass()->Size() : 0;
++			for ( j = 0; j < t->NumParameters(); j++ ) {
++				const idTypeDef *field = t->GetParmType( j )->FieldType();
++				retailVar_t v;
++				v.type = field->Type();
++				v.key = va( "%s::%s/%d", t->Name(), t->GetParmName( j ), v.type );
++				v.offset = offset;
++				v.newOffset = -1;
++				o.fields.Append( v );
++				offset += ( v.type == ev_object ) ? type_object.Size() : field->Size();
++			}
++		}
++	}
++}
++
++/*
++================
++idRetailScripts::Begin
++================
++*/
++void idRetailScripts::Begin( void ) {
++	idList<byte>				nowImage;
++	idList<retailVar_t>			nowGlobals;
++	idList<retailFunction_t>	nowFunctions;
++	idList<retailObject_t>		nowObjects;
++	idHashIndex					hash;
++	int							i, j, missing = 0;
++
++	End();
++	loading = true;
++	common->Printf( "Reading a save from the original game\n" );
++
++	fileSystem->SetOriginalPaksOnly( true );
++	idProgram::SetRetailLayout( true );
++	gameLocal.program.Startup( SCRIPT_DEFAULT );
++	checksum = gameLocal.program.CalculateChecksum( true );
++	gameLocal.program.DescribeForRetail( image, globals, functions, objects );
++	idProgram::SetRetailLayout( false );
++	fileSystem->SetOriginalPaksOnly( false );
++
++	gameLocal.program.Startup( SCRIPT_DEFAULT );
++	gameLocal.program.DescribeForRetail( nowImage, nowGlobals, nowFunctions, nowObjects );
++
++	RetailMatch( globals, nowGlobals );
++	for ( i = 0; i < nowFunctions.Num(); i++ ) {
++		hash.Add( hash.GenerateKey( nowFunctions[ i ].name ), i );
++	}
++	for ( i = 0; i < functions.Num(); i++ ) {
++		retailFunction_t &f = functions[ i ];
++		for ( j = hash.First( hash.GenerateKey( f.name ) ); j != -1; j = hash.Next( j ) ) {
++			if ( nowFunctions[ j ].name == f.name ) {
++				if ( nowFunctions[ j ].calls.Num() == f.calls.Num() ) {
++					f.newIndex = j;
++					RetailMatch( f.vars, nowFunctions[ j ].vars );
++				}
++				break;
++			}
++		}
++		missing += ( f.newIndex < 0 );
++	}
++	hash.Clear();
++	for ( i = 0; i < nowObjects.Num(); i++ ) {
++		hash.Add( hash.GenerateKey( nowObjects[ i ].name ), i );
++	}
++	for ( i = 0; i < objects.Num(); i++ ) {
++		for ( j = hash.First( hash.GenerateKey( objects[ i ].name ) ); j != -1; j = hash.Next( j ) ) {
++			if ( nowObjects[ j ].name == objects[ i ].name ) {
++				RetailMatch( objects[ i ].fields, nowObjects[ j ].fields );
++				break;
++			}
++		}
++	}
++	common->DPrintf( "original scripts: %d variables in %d bytes, %d functions (%d changed), %d objects\n",
++		globals.Num(), image.Num(), functions.Num(), missing, objects.Num() );
++}
++
++/*
++================
++idRetailScripts::End
++================
++*/
++void idRetailScripts::End( void ) {
++	loading = false;
++	error.Clear();
++	image.Clear();
++	globals.Clear();
++	functions.Clear();
++	objects.Clear();
++}
++
++/*
++================
++idRetailScripts::RestoreProgram
++
++The scripts are the same for every one of the original's own levels. A save with more scripts, or
++with another total size or checksum, was made with a mod or another version.
++================
++*/
++bool idRetailScripts::RestoreProgram( idRestoreGame *savefile ) {
++	int			i, num, index, saved;
++	idList<byte> now = image;
++
++	savefile->ReadInt( num );
++	if ( num != 0 ) {
++		Fail( "it uses %d extra scripts", num );
++		return false;
++	}
++
++	savefile->ReadInt( index );
++	while( index >= 0 ) {
++		if ( index >= now.Num() ) {
++			Fail( "script variable %d of %d", index, now.Num() );
++			return false;
++		}
++		savefile->ReadByte( now[ index ] );
++		savefile->ReadInt( index );
++	}
++
++	savefile->ReadInt( num );
++	savefile->ReadInt( saved );
++	if ( num != now.Num() || saved != checksum ) {
++		common->DPrintf( "scripts differ: %d bytes of variables, checksum %08x in the save, %d and %08x here\n", num, saved, now.Num(), checksum );
++		if ( num != now.Num() || !g_ignoreSaveScriptChecksum.GetBool() ) {
++			Fail( "it was made with other scripts" );
++			return false;
++		}
++	}
++
++	for ( i = 0; i < globals.Num(); i++ ) {
++		const retailVar_t &v = globals[ i ];
++		int size = RetailTypeSize( v.type );
++		if ( v.newOffset >= 0 && v.offset + size <= now.Num() && memcmp( &now[ v.offset ], &image[ v.offset ], size ) ) {
++			RetailCopyValue( gameLocal.program.VariableAt( v.newOffset ), &now[ v.offset ], v.type );
++		}
++	}
++	return true;
++}
++
++/*
++================
++idRetailScripts::RestoreObject
++================
++*/
++void idRetailScripts::RestoreObject( idRestoreGame *savefile, idScriptObject &object ) {
++	idStr	typeName;
++	int		size, i, j;
++
++	savefile->ReadString( typeName );
++	if ( typeName.Length() == 0 ) {
++		return;
++	}
++	if ( !object.SetType( typeName ) ) {
++		savefile->Error( "no script object '%s'", typeName.c_str() );
++	}
++	savefile->ReadInt( size );
++	for ( i = 0; i < objects.Num(); i++ ) {
++		if ( objects[ i ].name == typeName ) {
++			break;
++		}
++	}
++	if ( i == objects.Num() || size != objects[ i ].size ) {
++		savefile->Error( "script object '%s' has another size", typeName.c_str() );
++	}
++
++	idList<byte> data;
++	data.SetNum( size + 1 );
++	savefile->Read( data.Ptr(), size );
++	for ( j = 0; j < objects[ i ].fields.Num(); j++ ) {
++		const retailVar_t &v = objects[ i ].fields[ j ];
++		if ( v.newOffset >= 0 && v.offset + RetailTypeSize( v.type ) <= size ) {
++			RetailCopyValue( object.data + v.newOffset, &data[ v.offset ], v.type );
++		}
++	}
++}
++
++/*
++================
++idRetailScripts::Function
++================
++*/
++const retailFunction_t *idRetailScripts::Function( int index ) const {
++	return ( index >= 0 && index < functions.Num() ) ? &functions[ index ] : NULL;
++}
++
++/*
++================
++idRetailScripts::MapStatement
++
++A script only ever stops in a call, so the statement is found again by counting the calls before it.
++Returns -1 when it isn't one.
++================
++*/
++int idRetailScripts::MapStatement( const retailFunction_t &func, int statement, bool afterCall ) const {
++	const function_t	*now = gameLocal.program.GetFunction( func.newIndex );
++	int					call = statement - func.first - ( afterCall ? 1 : 0 );
++	int					i, n = 0;
++
++	if ( !afterCall && call == -1 ) {
++		return now->firstStatement - 1;		// not started yet
++	}
++	for ( i = 0; i < func.calls.Num() && func.calls[ i ] != call; i++ ) {
++	}
++	if ( i == func.calls.Num() ) {
++		return -1;
++	}
++	for ( int s = 0; s < now->numStatements; s++ ) {
++		unsigned short op = gameLocal.program.GetStatement( now->firstStatement + s ).op;
++		if ( op == OP_CALL || op == OP_THREAD || op == OP_OBJTHREAD || op == OP_OBJECTCALL || op == OP_EVENTCALL || op == OP_SYSCALL ) {
++			if ( n++ == i ) {
++				return now->firstStatement + s + ( afterCall ? 1 : 0 );
++			}
++		}
++	}
++	return -1;
++}
++
++/*
++================
++idInterpreter::RestoreRetail
++
++A thread of the player or a weapon stays empty: both are made anew after the load.
++================
++*/
++void idInterpreter::RestoreRetail( idRestoreGame *savefile ) {
++	int			i, j, func_index, waiting;
++	int			s[ MAX_STACK_DEPTH ], f[ MAX_STACK_DEPTH + 1 ], base[ MAX_STACK_DEPTH + 1 ];
++	byte		old[ LOCALSTACK_SIZE ];
++	int			depth, used;
++	idStr		funcname;
++
++	savefile->ReadInt( depth );
++	if ( depth < 0 || depth > MAX_STACK_DEPTH ) {
++		savefile->Error( "a script is %d calls deep", depth );
++	}
++	for( i = 0; i < depth; i++ ) {
++		savefile->ReadInt( s[ i ] );
++		savefile->ReadInt( f[ i ] );
++		savefile->ReadInt( base[ i ] );
++	}
++	savefile->ReadInt( maxStackDepth );
++	savefile->ReadInt( used );
++	if ( used < 0 || used > LOCALSTACK_SIZE ) {
++		savefile->Error( "a script uses %d bytes of stack", used );
++	}
++	savefile->Read( old, used );
++	savefile->ReadInt( base[ depth ] );
++	savefile->ReadInt( maxLocalstackUsed );
++	savefile->ReadInt( func_index );
++	f[ depth ] = func_index;
++	savefile->ReadInt( waiting );
++	savefile->ReadInt( popParms );
++	savefile->ReadString( funcname );
++	if ( funcname.Length() ) {
++		multiFrameEvent = idEventDef::FindEvent( funcname );
++	}
++	savefile->ReadObject( reinterpret_cast<idClass *&>( eventEntity ) );
++	savefile->ReadObject( reinterpret_cast<idClass *&>( thread ) );
++	savefile->ReadBool( doneProcessing );
++	savefile->ReadBool( threadDying );
++	savefile->ReadBool( terminateOnExit );
++	savefile->ReadBool( debug );
++
++	callStackDepth = depth;
++	localstackUsed = 0;
++	localstackBase = 0;
++	currentFunction = NULL;
++	instructionPointer = waiting;
++	memset( localstack, 0, sizeof( localstack ) );
++
++	// f[ i ] called f[ i + 1 ], whose variables start at base[ i + 1 ]
++	for ( i = 0; i <= depth; i++ ) {
++		const retailFunction_t *rf = retailScripts.Function( f[ i ] );
++		if ( rf && ( !rf->name.Icmpn( "player", 6 ) || !rf->name.Icmpn( "weapon_", 7 ) ) ) {
++			bool dying = threadDying;
++			Reset();
++			doneProcessing = true;
++			threadDying = dying;
++			return;
++		}
++	}
++	for ( i = 0; i <= depth; i++ ) {
++		const retailFunction_t *rf = retailScripts.Function( f[ i ] );
++		if ( !rf ) {
++			if ( i < depth ) {
++				callStack[ i ].f = NULL;
++				callStack[ i ].s = 0;
++				callStack[ i ].stackbase = 0;
++			}
++			continue;
++		}
++		const function_t *now = ( rf->newIndex >= 0 ) ? gameLocal.program.GetFunction( rf->newIndex ) : NULL;
++		int at = now ? retailScripts.MapStatement( *rf, ( i < depth ) ? s[ i ] : waiting, i < depth ) : -1;
++		int end = ( i < depth ) ? base[ i + 1 ] : used;
++		if ( !now || at < 0 || base[ i ] < 0 || end > used || base[ i ] + rf->locals > end || localstackUsed + now->locals > LOCALSTACK_SIZE ) {
++			if ( threadDying ) {
++				Reset();
++				threadDying = true;
++				return;
++			}
++			retailScripts.Fail( "the script function '%s' can't go on from where it was", rf->name.c_str() );
++			Reset();
++			doneProcessing = true;
++			return;
++		}
++
++		int newBase = localstackUsed;
++		for ( j = 0; j < rf->vars.Num(); j++ ) {
++			const retailVar_t &v = rf->vars[ j ];
++			if ( v.newOffset >= 0 ) {
++				RetailCopyValue( &localstack[ newBase + v.newOffset ], &old[ base[ i ] + v.offset ], v.type );
++			}
++		}
++		localstackUsed += now->locals;
++
++		// what's left is the object and arguments of an event that takes several frames
++		int pos = base[ i ] + rf->locals;
++		if ( i < depth && pos != end ) {
++			retailScripts.Fail( "the script function '%s' has %d odd bytes", rf->name.c_str(), end - pos );
++		} else if ( pos < end ) {
++			const char *format = multiFrameEvent ? multiFrameEvent->GetArgFormat() : "";
++			for ( j = -1; pos < end; j++ ) {
++				char c = ( j < 0 ) ? D_EVENT_ENTITY : format[ j ];
++				etype_t type = ( c == D_EVENT_STRING ) ? ev_string : ( c == D_EVENT_VECTOR ) ? ev_vector : ev_float;
++				if ( !c || pos + RetailTypeSize( type ) > end || localstackUsed + MAX_STRING_LEN > LOCALSTACK_SIZE ) {
++					retailScripts.Fail( "the script function '%s' has %d odd bytes", rf->name.c_str(), end - pos );
++					break;
++				}
++				RetailCopyValue( &localstack[ localstackUsed ], &old[ pos ], type );
++				localstackUsed += ( type == ev_string ) ? MAX_STRING_LEN : ( type == ev_vector ) ? E_EVENT_SIZEOF_VEC : sizeof( intptr_t );
++				pos += RetailTypeSize( type );
++			}
++		}
++
++		if ( i < depth ) {
++			callStack[ i ].f = now;
++			callStack[ i ].s = at;
++			callStack[ i ].stackbase = newBase;
++		} else {
++			currentFunction = now;
++			instructionPointer = at;
++			localstackBase = newBase;
++		}
++	}
++	popParms = 0;
++	maxLocalstackUsed = localstackUsed;
++}
+diff --git a/app/src/main/jni/d3es-multithread-master/neo/game/script/Script_Retail.h b/app/src/main/jni/d3es-multithread-master/neo/game/script/Script_Retail.h
+new file mode 100644
+index 0000000..c618447
+--- /dev/null
++++ b/app/src/main/jni/d3es-multithread-master/neo/game/script/Script_Retail.h
+@@ -0,0 +1,66 @@
++#ifndef __SCRIPT_RETAIL_H__
++#define __SCRIPT_RETAIL_H__
++
++/*
++	Reads the script part of a save made by the original 32-bit Doom 3 1.3.1 (save version 17).
++
++	Such a save holds raw script memory: values are 4 bytes instead of 8, and functions and
++	statements are numbers in the original's compiled scripts, which this port partly replaces.
++	So the original scripts are compiled first, in the 32-bit layout, to learn what every number
++	and offset stood for. Then the port's own scripts are compiled again and each thing is put
++	where the same name lives now.
++*/
++
++typedef struct retailVar_s {
++	idStr		key;			// name with its scope and type
++	int			offset;			// in the 32-bit layout
++	etype_t		type;
++	int			newOffset;		// in this build's layout, -1 if it isn't there any more
++} retailVar_t;
++
++typedef struct retailFunction_s {
++	idStr			name;
++	int				first, num;
++	int				locals;			// bytes of parameters and local variables
++	idList<int>		calls;			// statements that call something, counted from the first
++	idList<retailVar_t> vars;
++	int				newIndex;		// -1 if there is no such function, or it differs too much
++} retailFunction_t;
++
++typedef struct retailObject_s {
++	idStr				name;
++	int					size;
++	idList<retailVar_t>	fields;
++} retailObject_t;
++
++class idRetailScripts {
++public:
++	bool		loading;		// a version 17 save is being read
++	idStr		error;			// set when something in it couldn't be placed
++
++				idRetailScripts() { loading = false; checksum = 0; }
++
++	void		Begin( void );		// compiles both sets, before any object of the save exists
++	void		End( void );
++
++	bool		RestoreProgram( idRestoreGame *savefile );
++	void		RestoreObject( idRestoreGame *savefile, idScriptObject &object );
++	void		Fail( const char *fmt, ... );
++
++	const retailFunction_t *Function( int index ) const;
++	int			MapStatement( const retailFunction_t &func, int statement, bool afterCall ) const;
++
++private:
++	int							checksum;
++	idList<byte>				image;		// the original's variables before the game starts
++	idList<retailVar_t>			globals;
++	idList<retailFunction_t>	functions;
++	idList<retailObject_t>		objects;
++};
++
++extern idRetailScripts retailScripts;
++
++int  RetailTypeSize( etype_t type );
++void RetailCopyValue( byte *to, const byte *from, etype_t type );
++
++#endif
+diff --git a/app/src/main/jni/d3es-multithread-master/neo/mobile/Android_game.mk b/app/src/main/jni/d3es-multithread-master/neo/mobile/Android_game.mk
+index a085a1b..efb6206 100644
+--- a/app/src/main/jni/d3es-multithread-master/neo/mobile/Android_game.mk
++++ b/app/src/main/jni/d3es-multithread-master/neo/mobile/Android_game.mk
+@@ -133,6 +133,7 @@ src_game = \
+ 	game/script/Script_Compiler.cpp \
+ 	game/script/Script_Interpreter.cpp \
+ 	game/script/Script_Program.cpp \
++	game/script/Script_Retail.cpp \
+ 	game/script/Script_Thread.cpp \
+ 	game/physics/Clip.cpp \
+ 	game/physics/Force.cpp \
+diff --git a/app/src/main/jni/d3es-multithread-master/neo/renderer/RenderSystem.cpp b/app/src/main/jni/d3es-multithread-master/neo/renderer/RenderSystem.cpp
+index 88d5aff..8c6948a 100644
+--- a/app/src/main/jni/d3es-multithread-master/neo/renderer/RenderSystem.cpp
++++ b/app/src/main/jni/d3es-multithread-master/neo/renderer/RenderSystem.cpp
+@@ -785,6 +785,13 @@ void idRenderSystemLocal::BackendThreadShutdown()
+ 	}
+ }
+ 
++#ifdef DOOM3_NATIVE_FRAME
++void R_WaitForRenderThread()
++{
++	tr.BackendThreadWait();
++}
++#endif
++
+ void idRenderSystemLocal::RenderCommands(renderCrop_t *pc, byte *pix)
+ {
+ 	// Only do rendering if the app is actually active
+diff --git a/docs/STEAM_FRAME.md b/docs/STEAM_FRAME.md
+index 811095e..465e49d 100644
+--- a/docs/STEAM_FRAME.md
++++ b/docs/STEAM_FRAME.md
+@@ -29,6 +29,18 @@ The native build uses the Frame interaction profile. Weapon shortcuts select wea
+ | Left View | Tap for the PDA, hold for one second to recenter the body. In a menu, press to go back. |
+ | Right Menu | Open the pause menu |
+ 
++## Saves from the Steam game
++
++Saves from the original Doom 3 show up in the normal load menu with "Steam:" before their names. `launch.py` looks for them before the game starts, in every Steam library that has the original. A save comes in once. If you delete the copy here it stays deleted until you save over it in the original, and then the new one comes in. A copy you have saved over here is never replaced. The original's folder is only read, and saves made here never go back to it. Steam downloads your cloud saves when it installs or starts the original, so do one of those first if they're missing.
++
++To turn this off, set Copy Steam Saves to No on the VR options page. It applies from the next start.
++
++A save from the original's last version (1.3.1) loads where you left it, with the level, monsters, scripts, health, ammo and weapons as they were. The original's player and weapon objects don't fit this port, so I read past them and put the port's own player in the same place with the same inventory. An older save can only start its level again with what you carried. Those say "(level start)" in the menu. The game does the same if your copy of Doom 3 has different scripts from the one that made the save.
++
++A save holds raw script memory from a 32-bit build. The game compiles the original's scripts first to learn what each number meant, then moves everything to the same names in the port's scripts. `game/script/Script_Retail.cpp` does that part and `native/steam_saves.py` does the copying.
++
++I leave out Resurrection of Evil because this package doesn't include the expansion. Doom 3 BFG Edition is another engine with another save format, so its saves aren't copied.
++
+ ## Native headset check
+ 
+ On December 12, 2026 I launched the native executable through Steam. I checked the Mars City landing pad in both eye images. SteamVR accepted both 1728 × 1728 projection views and the engine spawned 1,969 entities from the Steam installation. I also launched the same shortcut with empty launch options and checked that the native process obtained OpenXR focus.
+diff --git a/native/launch.py b/native/launch.py
+index d21cf1d..2bdebf6 100755
+--- a/native/launch.py
++++ b/native/launch.py
+@@ -5,6 +5,8 @@ from pathlib import Path
+ import re
+ import sys
+ 
++import steam_saves
++
+ def vdf_values(path, key):
+     if not path.is_file():
+         return []
+@@ -12,20 +14,26 @@ def vdf_values(path, key):
+     return [value.replace(r"\\", "\\") for value in
+             re.findall(r'"' + key + r'"\s*"((?:\\.|[^"\\])*)"', contents, re.I)]
+ 
+-def game_directory():
++def game_directories():
+     steam = Path.home() / ".local/share/Steam"
+     for root in [steam, *map(Path, vdf_values(steam / "steamapps/libraryfolders.vdf", "path"))]:
+         apps = root / "steamapps"
+         for name in vdf_values(apps / "appmanifest_9050.acf", "installdir"):
+             game = apps / "common" / name
+-            if all((game / "base" / f"pak{i:03d}.pk4").is_file() for i in range(9)):
+-                return game
+-    sys.exit("Install the original Doom 3 (Steam app 9050) before launching Doom3Frame.")
++            if (game / "base").is_dir():
++                yield game
+ 
+ here = Path(__file__).resolve().parent
+-game = game_directory()
++games = list(dict.fromkeys(game_directories()))
++game = next((g for g in games if all((g / "base" / f"pak{i:03d}.pk4").is_file() for i in range(9))), None)
++if not game:
++    sys.exit("Install the original Doom 3 (Steam app 9050) before launching Doom3Frame.")
+ user = Path(os.getenv("XDG_DATA_HOME") or Path.home() / ".local/share") / "Doom3Frame"
+ user.mkdir(parents=True, exist_ok=True)
++try:
++    steam_saves.import_saves(games, user, lambda line: print(line, flush=True))
++except Exception as error:      # the game starts whatever is wrong with a save
++    print(f"[saves] {error!r}", flush=True)
+ os.environ.update(USER_FILES=str(user), DOOM3_FRAME_DATA=str(game),
+                   DOOM3_FRAME_SUPPORT=str(here / "vr-support"), SDL_VIDEODRIVER="x11")
+ os.execv(here / "Doom3Frame", [str(here / "Doom3Frame"), *sys.argv[1:]])
+diff --git a/native/package.py b/native/package.py
+index 3735ac9..efed5eb 100644
+--- a/native/package.py
++++ b/native/package.py
+@@ -5,6 +5,8 @@ from pathlib import Path
+ import shutil
+ from zipfile import ZipFile, ZIP_DEFLATED
+ 
++from steam_saves import with_saves_row
++
+ parser = argparse.ArgumentParser()
+ parser.add_argument("build", type=Path)
+ parser.add_argument("loader", type=Path)
+@@ -21,13 +23,17 @@ for name in ["Doom3Frame", "base.so"]:
+ shutil.copy2(here / "LICENSE.OpenXR", out / "lib/LICENSE.OpenXR")
+ shutil.copy2(args.loader, out / "lib/libopenxr_loader.so.1")
+ shutil.copy2(here / "launch.py", out / "launch.py")
++shutil.copy2(here / "steam_saves.py", out / "steam_saves.py")
+ (out / "launch.py").chmod(0o755)
+ support = out / "vr-support/base"
+ support.mkdir(parents=True, exist_ok=True)
+ src = main / "pk4/pak399"
+ with ZipFile(support / "pak399.pk4", "w", ZIP_DEFLATED) as archive:
+     for file in sorted(src.rglob("*")):
+-        if file.is_file():
+-            archive.write(file, file.relative_to(src))
++        name = file.relative_to(src).as_posix()
++        if name == "guis/vr_options.gui":
++            archive.writestr(name, with_saves_row(file.read_bytes()))
++        elif file.is_file():
++            archive.write(file, name)
+ for file in (main / "assets").glob("quest?_default.cfg"):
+     shutil.copy2(file, support / file.name)
+diff --git a/native/steam_saves.py b/native/steam_saves.py
+new file mode 100644
+index 0000000..30daad2
+--- /dev/null
++++ b/native/steam_saves.py
+@@ -0,0 +1,289 @@
++"""Bring saves from the original Doom 3 into Doom3Frame.
++
++launch.py calls this before the game starts. The original's folders are only ever read.
++
++A save by the original's last version is copied as it is, and the engine reads it (Script_Retail.cpp).
++One by an older version can only start its level again with what the player carried, and says so in the menu.
++"""
++import hashlib
++import json
++import os
++from pathlib import Path
++import re
++import stat
++import struct
++import zipfile
++
++LAST_VERSION, LAST_BUILD = 17, 1304     # Doom 3 1.3.1
++READER = 1              # goes up when more saves can be read, so the refused ones get another look
++MAX_SAVE = 64 << 20
++PLAYERS = 32
++
++
++class Refused(Exception):
++    pass
++
++
++def read_file(path, most):
++    """The whole of an ordinary file, without marking it as read where that's allowed"""
++    if not stat.S_ISREG(os.stat(path).st_mode):
++        raise Refused("it isn't a file")
++    try:
++        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOATIME", 0))
++    except PermissionError:
++        fd = os.open(path, os.O_RDONLY)
++    with open(fd, "rb") as file:
++        before = os.fstat(fd)
++        if before.st_size > most:
++            raise Refused("it's too big")
++        data = file.read(most + 1)
++        after = os.stat(path)
++    if (after.st_size, after.st_mtime_ns) != (before.st_size, before.st_mtime_ns) or len(data) != before.st_size:
++        raise BlockingIOError("it's being written")
++    return data, before
++
++
++def write_file(path, data, mtime_ns=None):
++    """Written beside its final name first, so there's never half a file under that name"""
++    part = path.with_name(path.name + ".part")
++    try:
++        part.unlink(missing_ok=True)
++        with open(part, "xb") as file:
++            file.write(data)
++            file.flush()
++            os.fsync(file.fileno())
++        if mtime_ns:
++            os.utime(part, ns=(mtime_ns, mtime_ns))
++        os.replace(part, path)
++    finally:
++        part.unlink(missing_ok=True)
++
++
++def read_save(data, levels):
++    """The level, and whether the whole save can be loaded. Checks the header and the list of objects"""
++    at = 0
++
++    def number(low, high):
++        nonlocal at
++        if at + 4 > len(data):
++            raise Refused("it stops halfway")
++        value, = struct.unpack_from("<i", data, at)
++        if not low <= value <= high:
++            raise Refused("it's damaged")
++        at += 4
++        return value
++
++    def text():
++        nonlocal at
++        size = number(0, 256)
++        at += size
++        if at > len(data):
++            raise Refused("it stops halfway")
++        return data[at - size:at]
++
++    try:
++        ours = text() == b"DOOM 3"
++    except Refused:
++        ours = False
++    if not ours:
++        raise Refused("it isn't a Doom 3 save")
++    version = number(1, 1000)
++    if version > LAST_VERSION:
++        raise Refused("it's from a newer version")
++    level = text().decode("latin-1").replace("\\", "/").lower().removesuffix(".map")
++    if level not in levels():
++        raise Refused("its level isn't in this game")
++    carried = 0
++    for player in range(PLAYERS):
++        count = number(0, 4096)
++        carried = carried or count
++        for _ in range(2 * count):
++            end = data.find(b"\0", at, at + 1024)
++            if end < 0:
++                raise Refused("it's damaged")
++            at = end + 1
++    if not carried:
++        raise Refused("it doesn't say what the player had")
++    if (version, number(0, 1 << 30)) != (LAST_VERSION, LAST_BUILD):
++        return level, False
++    kind = b""
++    for _ in range(number(1, 65536)):
++        kind = text()
++        if not re.fullmatch(rb"id\w+", kind):
++            raise Refused("it's damaged")
++    if number(0, 256):
++        raise Refused("it was made with a mod")
++    # Script threads are written last, and end with their name, two times and a flag. The engine can't cope with
++    # a save that stops halfway, so one that doesn't end like that isn't copied
++    if kind == b"idThread" and (data[-1] > 1 or not all(0 <= t < 1 << 30 for t in struct.unpack_from("<2i", data, len(data) - 9)) or not any(
++            data[-13 - size:-9 - size] == struct.pack("<i", size) and re.fullmatch(rb"[A-Za-z_][ -~]+", data[-9 - size:-9])
++            for size in range(3, 256))):
++        raise Refused("it stops halfway")
++    return level, True
++
++
++def read_picture(data):
++    """The picture as the original writes it, a plain 24 or 32 bit TGA, or None"""
++    if len(data) < 18 or data[1] != 0 or data[2] != 2 or data[16] not in (24, 32):
++        return None
++    width, height = struct.unpack_from("<HH", data, 12)
++    size = width * height * (data[16] // 8)
++    pixels = data[18 + data[0]:][:size]
++    if not (0 < width <= 1024 and 0 < height <= 1024) or len(pixels) != size:
++        return None
++    return bytes([0, 0, 2]) + bytes(9) + struct.pack("<HH", width, height) + bytes([data[16], data[17] & 0x20]) + pixels
++
++
++def read_words(data):
++    """The save's name and its level's title, from the description beside it"""
++    words = re.findall(r'"((?:\\.|[^"\\])*)"', data[:4096].decode("latin-1"))
++    words = [re.sub(r"\^.", "", re.sub(r"\\(.)", r"\1", word)) for word in words[:2]]
++    words = ["".join(c for c in word if c.isprintable() and c not in '"\\').strip()[:48] for word in words]
++    return (words + ["", ""])[:2]
++
++
++def inside(folder, *names):
++    """A folder by its names in any case, or None"""
++    for name in names:
++        try:
++            matches = sorted(p for p in folder.iterdir() if p.name.lower() == name.lower() and p.is_dir())
++        except OSError:
++            return None
++        if not matches:
++            return None
++        folder = next((p for p in matches if p.name == name), matches[0])
++    return folder
++
++
++def game_levels(games):
++    levels = set()
++    for game in games:
++        for pak in game.glob("base/*.pk4"):
++            try:
++                with zipfile.ZipFile(pak) as z:
++                    levels.update(n[5:-4].lower() for n in z.namelist() if re.fullmatch(r"maps/.+\.map", n, re.I))
++            except (OSError, zipfile.BadZipFile):
++                pass
++    return levels
++
++
++def digest(data):
++    return hashlib.sha256(data).hexdigest()
++
++
++def free_name(name, into):
++    """A menu name that no save has, and the file name the engine makes of it (ScrubSaveGameFileName)"""
++    taken = {p.name.lower() for p in into.iterdir()}
++    number = 1
++    while True:
++        label = f"Steam: {name}{f' {number}' if number > 1 else ''}"
++        file = re.sub(r"[^A-Za-z0-9_]", "_", label)
++        if not any(f"{file}{end}".lower() in taken for end in (".save", ".txt", ".tga")):
++            return label, file
++        number += 1
++
++
++def copy_save(path, last, listed, into, levels):
++    """Copy a new or changed save. Gives its line for the list, and whether there's a new copy"""
++    data, info = read_file(path, MAX_SAVE)
++    entry = {"size": info.st_size, "time": info.st_mtime_ns, "sum": digest(data)}
++    # The same save under a new date or in a second place shares the copy it has
++    for other in listed.values():
++        if other.get("sum") == entry["sum"] and "copy" in other:
++            return {**other, **entry}, False
++    level, whole = read_save(data, levels)
++
++    def beside(end, most):
++        for other in path.parent.iterdir():
++            if other.name.lower() == path.stem.lower() + end:
++                try:
++                    return read_file(other, most)[0]
++                except (OSError, Refused):
++                    break
++        return b""
++    name, title = read_words(beside(".txt", 65536))
++    picture = read_picture(beside(".tga", 4 << 20))
++    name = name or re.sub(r"[^\w -]", "_", path.stem, flags=re.A)[:48]
++    if not whole:
++        name += " (level start)"
++
++    # An older copy is replaced if it's still as it came. If it was saved over here, or it's another save's
++    # copy too, it stays and the new one gets a name of its own
++    label = file = None
++    if last and "copy" in last and sum(other.get("copy") == last["copy"] for other in listed.values()) == 1:
++        old = into / f"{last['copy']}.save"
++        if not old.exists() or digest(old.read_bytes()) == last["sum"]:
++            label, file = last["label"], last["copy"]
++    into.mkdir(parents=True, exist_ok=True)
++    if not file:
++        label, file = free_name(name, into)
++
++    # The menu lists the .save files, so that one's last
++    shot = f"guis/assets/autosave/{level.split('/')[-1]}"
++    if picture:
++        shot = f"savegames/{file}.tga"
++        write_file(into / f"{file}.tga", picture)
++    write_file(into / f"{file}.txt", f'"{label}"\n"{title or level}"\n"{shot}"\n'.encode("latin-1"))
++    write_file(into / f"{file}.save", data, info.st_mtime_ns)
++    return {**entry, "copy": file, "label": label}, True
++
++
++def import_saves(games, user, say=print):
++    """Copy what's new. games are the folders of the original, user is Doom3Frame's own"""
++    # The game leaves a setting out of the file until it has saved its settings once, and it's on until then
++    config = user / "config/base/doom3quest.cfg"
++    if config.is_file() and re.search(r'^seta vr_steamSaves "0"', config.read_text("latin-1"), re.M):
++        return
++    into, list_path = user / "saves_v1.3/base/savegames", user / "steam-saves.json"
++    try:
++        listed = json.loads(list_path.read_text())
++    except FileNotFoundError:
++        listed = {}
++    found = []
++
++    def levels():
++        if not found:
++            found.append(game_levels(games))
++        return found[0]
++    count, before = 0, json.dumps(listed)
++    try:
++        folders = list(filter(None, (inside(game, "base", "savegames") for game in games)))
++        for path in [p for folder in folders for p in sorted(folder.iterdir()) if p.name.lower().endswith(".save")]:
++            last = listed.get(str(path))
++            try:
++                info = path.stat()
++                if last and (last["size"], last["time"]) == (info.st_size, info.st_mtime_ns):
++                    if "why" not in last:
++                        continue
++                    if last["reader"] == READER:
++                        raise Refused(last["why"])
++                listed[str(path)], new = copy_save(path, last, listed, into, levels)
++                if new:
++                    count += 1
++                    say(f"[saves] {path.name!r} is here as {listed[str(path)]['label']!r}")
++            except Refused as e:
++                say(f"[saves] {path.name!r} left where it is: {e}")
++                # A copy of how it was before stays known
++                listed[str(path)] = {**(last or {}), "size": info.st_size, "time": info.st_mtime_ns,
++                                     "why": str(e), "reader": READER}
++            except OSError as e:
++                say(f"[saves] {path.name!r} left where it is: {e.strerror or e}")
++    finally:
++        after = json.dumps(listed)
++        if after != before:
++            write_file(list_path, json.dumps(listed, indent=1).encode())
++    if count:
++        say(f"[saves] {count} new from the original Doom 3")
++
++
++def with_saves_row(gui):
++    """Put a Copy Steam Saves row under Mute footsteps, the last one of the general options. For packaging"""
++    gui = gui.decode("latin-1").replace("\r\n", "\n")
++    start, end = (gui.index(mark) for mark in ("\t\t// Mute footsteps", "\t}\n\n//=====================================================\n// Performance options"))
++    row = gui[start:end]
++    for old, new in [("// Mute footsteps", "// Copies of the original game's saves"), ("vr_mute_footsteps", "vr_steam_saves"),
++                     ("0, 308,", "0, 330,"), ('"Mute footsteps"', '"Copy Steam Saves"'), ("vr_muteFootsteps", "vr_steamSaves")]:
++        if row.count(old) != 1:
++            raise ValueError(f"vr_options.gui has changed, no single {old} in the footsteps row")
++        row = row.replace(old, new)
++    return (gui[:end] + "\n" + row + gui[end:]).encode("latin-1")
+-- 
+2.37.3.windows.1
+

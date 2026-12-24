@@ -18,7 +18,8 @@ PROGRAM = ['COPYING.txt',
  'base.so',
  'launch.py',
  'lib/LICENSE.OpenXR',
- 'lib/libopenxr_loader.so.1']
+ 'lib/libopenxr_loader.so.1',
+ 'steam_saves.py']
 
 
 def main():

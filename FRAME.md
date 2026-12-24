@@ -30,6 +30,18 @@ The native build uses the Frame interaction profile. Weapon shortcuts select wea
 | Right Menu | Open the pause menu |
 
 
+## Saves from the Steam game
+
+Saves from the original Doom 3 show up in the normal load menu with "Steam:" before their names. `launch.py` looks for them before the game starts, in every Steam library that has the original. A save comes in once. If you delete the copy here it stays deleted until you save over it in the original, and then the new one comes in. A copy you have saved over here is never replaced. The original's folder is only read, and saves made here never go back to it. Steam downloads your cloud saves when it installs or starts the original, so do one of those first if they're missing.
+
+To turn this off, set Copy Steam Saves to No on the VR options page. It applies from the next start.
+
+A save from the original's last version (1.3.1) loads where you left it, with the level, monsters, scripts, health, ammo and weapons as they were. The original's player and weapon objects don't fit this port, so I read past them and put the port's own player in the same place with the same inventory. An older save can only start its level again with what you carried. Those say "(level start)" in the menu. The game does the same if your copy of Doom 3 has different scripts from the one that made the save.
+
+A save holds raw script memory from a 32-bit build. The game compiles the original's scripts first to learn what each number meant, then moves everything to the same names in the port's scripts. `game/script/Script_Retail.cpp` does that part and `native/steam_saves.py` does the copying.
+
+I leave out Resurrection of Evil because this package doesn't include the expansion. Doom 3 BFG Edition is another engine with another save format, so its saves aren't copied.
+
 ## Performance
 
 I set the Doom3Frame shortcut to 2160 × 2160 per eye and 120 Hz in SteamVR. The engine uses the recommended swapchain size at startup. Physics and scripts run on their own 60 Hz clock. Adjust the per-game resolution and refresh rate in SteamVR before starting the game.
